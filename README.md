@@ -1,6 +1,8 @@
-# Game Booster (working title)
+<img src="logo.svg" width="96" alt="Occam logo: a green safety razor blade">
 
-A small, open-source game booster for Windows, written in Rust.
+# Occam
+
+A small, open-source game booster for Windows, written in Rust. Named after Occam's razor: the simplest fix wins.
 
 It frees up your PC while you play and puts everything back when you stop.
 
@@ -26,7 +28,7 @@ It frees up your PC while you play and puts everything back when you stop.
 
 ```powershell
 cargo build --release
-.\target\release\game-booster.exe
+.\target\release\occam.exe
 ```
 
 Run the tests:
@@ -39,7 +41,7 @@ cargo test -- --ignored --nocapture
 
 ## Where it keeps its data
 
-Everything is stored as plain text files next to `game-booster.exe`:
+Everything is stored as plain text files next to `occam.exe`:
 
 | File | What it holds |
 |------|---------------|
@@ -49,7 +51,7 @@ Everything is stored as plain text files next to `game-booster.exe`:
 | `hidden.txt` | Games you hid from the library |
 | `previous_scheme.txt` | Your power plan before boosting (deleted after restore) |
 
-*Start with Windows* adds a `GameBooster` entry to `HKCU\...\CurrentVersion\Run`.
+*Start with Windows* adds an `Occam` entry to `HKCU\...\CurrentVersion\Run`.
 
 ## Good to know
 

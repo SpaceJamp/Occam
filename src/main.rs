@@ -1,4 +1,4 @@
-﻿//! A small Cortex-style game booster for Windows: game library, boost toggles, auto-boost.
+//! Occam: a small game booster for Windows: game library, boost toggles, auto-boost.
 #![windows_subsystem = "windows"] // no console window behind the GUI
 use eframe::egui::{self, vec2, Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, TextEdit};
 use std::{
@@ -388,10 +388,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
             .with_min_inner_size([720.0, 480.0])
-            .with_title("Game Booster"),
+            .with_title("Occam"),
         ..Default::default()
     };
-    eframe::run_native("Game Booster", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Occam", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 impl App {
@@ -448,8 +448,8 @@ impl App {
 
     fn sidebar(&mut self,ui: &mut egui::Ui, st: &Status) {
         ui.add_space(8.0);
-        ui.label(RichText::new("GAME").color(GREEN).strong().size(26.0));
-        ui.label(RichText::new("BOOSTER").color(Color32::WHITE).strong().size(26.0));
+        ui.label(RichText::new("OCCAM").color(GREEN).strong().size(30.0));
+        ui.label(RichText::new("game booster").color(Color32::GRAY));
         ui.add_space(28.0);
         for (p, label) in [(Page::Games, "Games"), (Page::Boost, "Boost"), (Page::Diagnostics, "Diagnostics"), (Page::Settings, "Settings")] {
             let text = RichText::new(label).size(17.0).color(if self.page == p { GREEN } else { Color32::LIGHT_GRAY });
@@ -690,7 +690,7 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("AUTOMATION").small().strong().color(Color32::GRAY));
             ui.checkbox(&mut s.auto, "Auto-boost when a library game starts, restore when it closes");
-            if ui.checkbox(&mut self.startup, "Start Game Booster with Windows").changed() {
+            if ui.checkbox(&mut self.startup, "Start Occam with Windows").changed() {
                 set_startup(self.startup);
             }
         });
@@ -871,7 +871,7 @@ fn top(m: ByName, n: usize) -> Vec<(String, u64)> {
 fn is_protected(name: &str) -> bool {
     const CRITICAL: [&str; 14] = [
         "system", "registry", "memory compression", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
-        "services.exe", "lsass.exe", "svchost.exe", "dwm.exe", "fontdrvhost.exe", "msmpeng.exe", "game-booster.exe",
+        "services.exe", "lsass.exe", "svchost.exe", "dwm.exe", "fontdrvhost.exe", "msmpeng.exe", "occam.exe",
     ];
     CRITICAL.contains(&name.to_lowercase().as_str())
 }
@@ -947,15 +947,15 @@ fn card(ui: &mut egui::Ui,add: impl FnOnce(&mut egui::Ui)) {
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 fn startup_enabled() -> bool {
-    run("reg", &["query", RUN_KEY, "/v", "GameBooster"]).contains("GameBooster")
+    run("reg", &["query", RUN_KEY, "/v", "Occam"]).contains("Occam")
 }
 
 fn set_startup(on: bool) {
     if on {
         let exe = format!("\"{}\"", env::current_exe().unwrap().display());
-        run("reg", &["add", RUN_KEY, "/v", "GameBooster", "/t", "REG_SZ", "/d", &exe, "/f"]);
+        run("reg", &["add", RUN_KEY, "/v", "Occam", "/t", "REG_SZ", "/d", &exe, "/f"]);
     } else {
-        run("reg", &["delete", RUN_KEY, "/v", "GameBooster", "/f"]);
+        run("reg", &["delete", RUN_KEY, "/v", "Occam", "/f"]);
     }
 }
 

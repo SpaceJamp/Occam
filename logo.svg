@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Occam logo: a green safety razor blade">
+  <rect width="256" height="256" rx="52" fill="#0c0c0e"/>
+  <g transform="rotate(-28 128 128)">
+    <!-- double-edged safety razor blade -->
+    <rect x="34" y="84" width="188" height="88" rx="12" fill="#3ddc5a"/>
+    <!-- sharpened edges -->
+    <rect x="42" y="84" width="172" height="7" fill="#b6f7c2"/>
+    <rect x="42" y="165" width="172" height="7" fill="#b6f7c2"/>
+    <!-- side notches -->
+    <rect x="30" y="116" width="16" height="24" rx="4" fill="#0c0c0e"/>
+    <rect x="210" y="116" width="16" height="24" rx="4" fill="#0c0c0e"/>
+    <!-- centre slot -->
+    <rect x="70" y="122" width="116" height="12" rx="6" fill="#0c0c0e"/>
+    <circle cx="70" cy="128" r="13" fill="#0c0c0e"/>
+    <circle cx="128" cy="128" r="16" fill="#0c0c0e"/>
+    <circle cx="186" cy="128" r="13" fill="#0c0c0e"/>
+  </g>
+</svg>

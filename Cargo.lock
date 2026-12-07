@@ -1227,14 +1227,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "game-booster"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "image",
-]
-
-[[package]]
 name = "gethostname"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2266,6 +2258,14 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "occam"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "image",
 ]
 
 [[package]]
