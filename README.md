@@ -32,7 +32,7 @@ It frees up your PC while you play and puts everything back when you stop.
 
 - Windows 10 or 11
 - [Rust](https://rustup.rs) (to build it)
-- Administrator rights for *Clear RAM* and for stopping some processes. Use **Restart as admin** in the app.
+- Administrator rights. Occam always runs as admin, so Windows shows a UAC prompt each time you open it.
 
 ## Build and run
 
@@ -61,7 +61,7 @@ Everything is stored as plain text files next to `occam.exe`:
 | `hidden.txt` | Games you hid from the library |
 | `previous_scheme.txt` | Your power plan before boosting (deleted after restore) |
 
-*Start with Windows* adds an `Occam` entry to `HKCU\...\CurrentVersion\Run`.
+*Start with Windows* creates an `Occam` task in Task Scheduler that starts it as admin when you sign in, without a UAC prompt.
 
 ## Good to know
 

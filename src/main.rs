@@ -136,7 +136,7 @@ fn should_purge(free: u64, standby: u64) -> bool {
 /// Runs memory-list commands (what RAMMap / ISLC do). Returns how much memory became available.
 fn clear_ram(cmds: &[u32]) -> Result<u64, String> {
     if !enable_privilege("SeProfileSingleProcessPrivilege") || !enable_privilege("SeIncreaseQuotaPrivilege") {
-        return Err("needs admin: use Restart as admin".into());
+        return Err("needs admin".into());
     }
     let before = avail_ram();
     for &cmd in cmds {
@@ -466,10 +466,9 @@ impl App {
         }
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.add_space(8.0);
-            if self.admin {
-                ui.label(RichText::new("Running as admin").small().color(Color32::GRAY));
-            } else if ui.button("Restart as admin").clicked() {
-                restart_as_admin(&self.sh);
+            if !self.admin {
+                // The manifest makes Windows elevate Occam; this only shows if that was bypassed somehow.
+                ui.label(RichText::new("Not running as admin").small().color(ORANGE));
             }
             ui.add_space(8.0);
             let (text, color) = if st.boosted { ("BOOSTED", GREEN) } else { ("IDLE", Color32::GRAY) };
@@ -691,14 +690,19 @@ impl App {
                     }
                 });
             }
-            ui.checkbox(&mut s.clear_ram, "Clear RAM (needs admin)");
+            ui.checkbox(&mut s.clear_ram, "Clear RAM");
             ui.checkbox(&mut s.awake, "Keep PC from sleeping");
         });
         card(ui, |ui| {
             ui.label(RichText::new("AUTOMATION").small().strong().color(Color32::GRAY));
             ui.checkbox(&mut s.auto, "Auto-boost when a library game starts, restore when it closes");
             if ui.checkbox(&mut self.startup, "Start Occam with Windows").changed() {
-                set_startup(self.startup);
+                let want = self.startup;
+                set_startup(want);
+                self.startup = startup_enabled(); // show what actually happened
+                if self.startup != want {
+                    self.sh.say("Could not change Start with Windows");
+                }
             }
         });
         card(ui, |ui| {
@@ -956,32 +960,29 @@ fn card(ui: &mut egui::Ui,add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(12.0);
 }
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-
 fn startup_enabled() -> bool {
-    run("reg", &["query", RUN_KEY, "/v", "Occam"]).contains("Occam")
+    run("schtasks", &["/query", "/tn", "Occam"]).contains("Occam")
 }
 
+/// Windows silently skips admin-only apps in the Run key at logon, so start-up uses a scheduled task
+/// with highest privileges (which also skips the UAC prompt). No time limit or battery rules: the
+/// Task Scheduler defaults would kill Occam after 3 days and not start it on battery.
 fn set_startup(on: bool) {
+    // Older versions used the Run key; remove that entry either way.
+    run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Occam", "/f"]);
     if on {
-        let exe = format!("\"{}\"", env::current_exe().unwrap().display());
-        run("reg", &["add", RUN_KEY, "/v", "Occam", "/t", "REG_SZ", "/d", &exe, "/f"]);
+        let exe = env::current_exe().unwrap().display().to_string().replace('\'', "''");
+        let script = format!(
+            "$a = New-ScheduledTaskAction -Execute '{exe}'; \
+             $t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
+             $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive; \
+             $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; \
+             Register-ScheduledTask -TaskName Occam -Action $a -Trigger $t -Principal $p -Settings $s -Force"
+        );
+        run("powershell", &["-NoProfile", "-Command", &script]);
     } else {
-        run("reg", &["delete", RUN_KEY, "/v", "Occam", "/f"]);
+        run("schtasks", &["/delete", "/tn", "Occam", "/f"]);
     }
-}
-
-fn restart_as_admin(sh: &Shared) {
-    let exe = env::current_exe().unwrap().display().to_string().replace('\'', "''");
-    let ok = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{exe}' -Verb RunAs")])
-        .creation_flags(NO_WINDOW)
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        std::process::exit(0);
-    }
-    sh.say("Admin restart was cancelled.");
 }
 
 // ---------- game discovery ----------

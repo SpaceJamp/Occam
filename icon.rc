@@ -1,1 +1,4 @@
 1 ICON "assets/icon.ico"
+#ifdef REQUIRE_ADMIN
+1 24 "occam.manifest"
+#endif
