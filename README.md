@@ -5,8 +5,6 @@
 >
 > **Occam runs as administrator and can stop processes, change your power plan and clear system memory.**
 > Read the code before you trust it with that. It has only been tested on one PC, and some features have never run in a real game session.
->
-> Use it at your own risk.
 
 <img src="logo.svg" width="96" alt="Occam logo: a green safety razor blade">
 
