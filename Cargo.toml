@@ -1,0 +1,12 @@
+[package]
+name = "game-booster"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.38.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+
+[profile.release]
+opt-level = "z"
+strip = true

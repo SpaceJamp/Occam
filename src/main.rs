@@ -1,0 +1,1157 @@
+﻿//! A small Cortex-style game booster for Windows: game library, boost toggles, auto-boost.
+#![windows_subsystem = "windows"] // no console window behind the GUI
+use eframe::egui::{self, vec2, Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, TextEdit};
+use std::{
+    env, fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::Ordering::Relaxed,
+        mpsc::{self, RecvTimeoutError},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+
+const HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"; // built-in "High performance" plan
+const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW: no console flash for powercfg/taskkill
+const GREEN: Color32 = Color32::from_rgb(0x3d, 0xdc, 0x5a);
+const SIDEBAR: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0e);
+const BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x1a);
+const TILE: Color32 = Color32::from_rgb(0x26, 0x26, 0x2c);
+const ORANGE: Color32 = Color32::from_rgb(0xf0, 0x9a, 0x2a);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn CloseHandle(h: isize) -> i32;
+    fn K32EnumProcesses(pids: *mut u32, cb: u32, needed: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+    fn SetThreadExecutionState(flags: u32) -> u32;
+    fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+    fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn GetDiskFreeSpaceExW(path: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    fn GetTickCount64() -> u64;
+    fn K32GetProcessMemoryInfo(h: isize, pmc: *mut MemCounters, cb: u32) -> i32;
+    fn GetProcessIoCounters(h: isize, io: *mut u64) -> i32;
+}
+
+#[repr(C)]
+struct MemStatus {
+    len: u32,
+    load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    rest: [u64; 5],
+}
+
+#[repr(C)]
+struct MemCounters {
+    cb: u32,
+    page_faults: u32,
+    peak_ws: usize,
+    ws: usize, // working set = RAM the process is using now
+    rest: [usize; 6],
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+}
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(h: isize, access: u32, token: *mut isize) -> i32;
+    fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut [u32; 2]) -> i32;
+    fn AdjustTokenPrivileges(token: isize, disable_all: i32, new: *const TokenPrivilege, len: u32, prev: *mut u8, ret: *mut u32) -> i32;
+    fn GetTokenInformation(token: isize, class: u32, info: *mut u32, len: u32, ret: *mut u32) -> i32;
+}
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSetSystemInformation(class: u32, info: *mut u32, len: u32) -> i32;
+    fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+}
+
+#[repr(C)]
+struct TokenPrivilege {
+    count: u32,
+    luid: [u32; 2],
+    attrs: u32,
+}
+
+fn own_token(access: u32) -> Option<isize> {
+    let mut t = 0;
+    (unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut t) } != 0).then_some(t)
+}
+
+/// True only when the process really runs elevated (UAC "Run as administrator").
+fn is_elevated() -> bool {
+    let Some(t) = own_token(0x8) else { return false }; // TOKEN_QUERY
+    let (mut elevated, mut n) = (0u32, 0u32);
+    let ok = unsafe { GetTokenInformation(t, 20, &mut elevated, 4, &mut n) }; // TokenElevation
+    unsafe { CloseHandle(t) };
+    ok != 0 && elevated != 0
+}
+
+/// Admins hold privileges like this one, but they start switched off; a process must turn them on.
+fn enable_privilege(name: &str) -> bool {
+    let Some(t) = own_token(0x20 | 0x8) else { return false }; // ADJUST_PRIVILEGES | QUERY
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut tp = TokenPrivilege { count: 1, luid: [0; 2], attrs: 2 }; // SE_PRIVILEGE_ENABLED
+    let ok = unsafe {
+        LookupPrivilegeValueW(std::ptr::null(), wide.as_ptr(), &mut tp.luid) != 0
+            && AdjustTokenPrivileges(t, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0
+            // AdjustTokenPrivileges "succeeds" even when the privilege isn't held: check for ERROR_NOT_ALL_ASSIGNED.
+            && std::io::Error::last_os_error().raw_os_error() != Some(1300)
+    };
+    unsafe { CloseHandle(t) };
+    ok
+}
+
+fn avail_ram() -> u64 {
+    let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    m.avail_phys
+}
+
+// SystemMemoryListInformation (class 80) commands.
+const EMPTY_WORKING_SETS: u32 = 2;
+const PURGE_STANDBY: u32 = 4;
+const GB: u64 = 1024 * 1024 * 1024;
+
+/// (free, standby) bytes. Windows counts standby cache as "available", so only these lists show it.
+fn mem_lists() -> Option<(u64, u64)> {
+    // SYSTEM_MEMORY_LIST_INFORMATION: zero, free, modified, modified-no-write, bad, standby[8], repurposed[8], modified-pagefile
+    let mut info = [0usize; 22];
+    let status = unsafe { NtQuerySystemInformation(80, info.as_mut_ptr() as *mut u8, std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) };
+    let page = 4096u64;
+    (status >= 0).then(|| ((info[0] + info[1]) as u64 * page, info[5..13].iter().sum::<usize>() as u64 * page))
+}
+
+/// ISLC-style rule: purge only when free memory is low and there is real cache to reclaim.
+fn should_purge(free: u64, standby: u64) -> bool {
+    free < 4 * GB && standby > GB
+}
+
+/// Runs memory-list commands (what RAMMap / ISLC do). Returns how much memory became available.
+fn clear_ram(cmds: &[u32]) -> Result<u64, String> {
+    if !enable_privilege("SeProfileSingleProcessPrivilege") || !enable_privilege("SeIncreaseQuotaPrivilege") {
+        return Err("needs admin: use Restart as admin".into());
+    }
+    let before = avail_ram();
+    for &cmd in cmds {
+        let mut cmd = cmd;
+        let status = unsafe { NtSetSystemInformation(80, &mut cmd, 4) };
+        if status < 0 {
+            return Err(format!("Windows refused (NTSTATUS 0x{:08x})", status as u32));
+        }
+    }
+    Ok(avail_ram().saturating_sub(before))
+}
+
+// ---------- shared state ----------
+
+#[derive(Clone)]
+enum Launch {
+    Steam(String),
+    Exe(String),
+}
+
+#[derive(Clone)]
+struct Game {
+    name: String,
+    dir: String, // lowercase install folder ending in '\'; a process inside it means the game is running
+    cover: Option<String>,
+    launch: Launch,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Settings {
+    power: bool,
+    close_apps: bool,
+    clear_ram: bool,
+    awake: bool,
+    auto: bool,
+}
+
+impl Settings {
+    fn load() -> Self {
+        let s = fs::read_to_string(dir().join("settings.txt")).unwrap_or_default();
+        let on = |k: &str| !s.contains(&format!("{k}=0"));
+        Settings { power: on("power"), close_apps: on("close_apps"), clear_ram: on("clear_ram"), awake: on("awake"), auto: on("auto") }
+    }
+    fn save(&self) {
+        let b = |v: bool| v as u8;
+        let text = format!(
+            "power={}\nclose_apps={}\nclear_ram={}\nawake={}\nauto={}\n",
+            b(self.power), b(self.close_apps), b(self.clear_ram), b(self.awake), b(self.auto)
+        );
+        fs::write(dir().join("settings.txt"), text).ok();
+    }
+}
+
+#[derive(Default, Clone)]
+struct Status {
+    boosted: bool,
+    game: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct Diag {
+    cpu_name: String,
+    gpu: String,
+    os: String,
+    threads: usize,
+    game_mode_off: bool,
+    cpu: f32, // percent
+    mem_used: u64,
+    mem_total: u64,
+    disk_free: u64,
+    disk_total: u64,
+    uptime_s: u64,
+    plan: String,
+    top: Vec<(String, u64)>,
+    writers: Vec<(String, u64)>, // bytes per second
+}
+
+struct Shared {
+    diag: Mutex<Diag>,
+    diag_visible: std::sync::atomic::AtomicBool,
+    log: Mutex<String>,
+    status: Mutex<Status>,
+    settings: Mutex<Settings>,
+    games: Mutex<Vec<Game>>,
+    ctx: egui::Context,
+}
+
+impl Shared {
+    fn say(&self, s: impl AsRef<str>) {
+        let mut l = self.log.lock().unwrap();
+        l.push_str(s.as_ref());
+        l.push('\n');
+        self.ctx.request_repaint();
+    }
+}
+
+enum Cmd {
+    Boost,
+    Restore,
+    Play(Game),
+}
+
+// ---------- worker: does all boosting, watches for games ----------
+
+fn worker(sh: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
+    let mut watching: Option<(String, bool)> = None; // (game dir, seen running yet)
+    let mut skip: Option<String> = None; // game the user un-boosted by hand: don't auto-boost it again
+    let mut last_purge = std::time::Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Cmd::Boost) => {
+                boost(&sh, None);
+                watching = None;
+            }
+            Ok(Cmd::Restore) => {
+                restore(&sh);
+                skip = watching.take().map(|w| w.0);
+            }
+            Ok(Cmd::Play(g)) => {
+                if !sh.status.lock().unwrap().boosted {
+                    boost(&sh, Some(&g.name));
+                }
+                sh.say(format!("Launching {} ...", g.name));
+                match launch(&g) {
+                    Ok(()) => watching = Some((g.dir, false)),
+                    Err(e) => sh.say(format!("Could not launch: {e}")),
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // While boosted: keep free memory up by purging only the standby cache, never the game's memory.
+                let keep_free = sh.status.lock().unwrap().boosted && sh.settings.lock().unwrap().clear_ram;
+                if keep_free && last_purge.elapsed() > Duration::from_secs(10) {
+                    if let Some((free, standby)) = mem_lists().filter(|&(f, s)| should_purge(f, s)) {
+                        last_purge = std::time::Instant::now();
+                        if clear_ram(&[PURGE_STANDBY]).is_ok() {
+                            sh.say(format!("Free memory low ({}): purged {} standby cache", gb(free), gb(standby)));
+                        }
+                    }
+                }
+                let paths = process_paths();
+                let running = |d: &str| paths.iter().any(|p| p.starts_with(d));
+                if skip.as_deref().is_some_and(|d| !running(d)) {
+                    skip = None;
+                }
+                if let Some((d, seen)) = &mut watching {
+                    if running(d) {
+                        *seen = true;
+                    } else if *seen {
+                        sh.say("Game closed.");
+                        restore(&sh);
+                        watching = None;
+                    }
+                } else if sh.settings.lock().unwrap().auto && !sh.status.lock().unwrap().boosted {
+                    let games = sh.games.lock().unwrap().clone();
+                    if let Some(g) = games.iter().find(|g| running(&g.dir) && skip.as_deref() != Some(&g.dir)) {
+                        sh.say(format!("Detected {}", g.name));
+                        boost(&sh, Some(&g.name));
+                        watching = Some((g.dir.clone(), true));
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn boost(sh: &Shared, game: Option<&str>) {
+    let s = *sh.settings.lock().unwrap();
+    sh.say(format!("--- Boost{} ---", game.map(|g| format!(" for {g}")).unwrap_or_default()));
+    if s.power {
+        if let Some(guid) = parse_scheme(&run("powercfg", &["/getactivescheme"])) {
+            if guid != HIGH_PERF {
+                fs::write(dir().join("previous_scheme.txt"), guid).ok();
+            }
+        }
+        run("powercfg", &["/setactive", HIGH_PERF]);
+        sh.say("Power plan: High performance");
+    }
+    if s.close_apps {
+        // No /F: apps get a normal close request so they can save their work.
+        for name in parse_list(&fs::read_to_string(dir().join("kill_list.txt")).unwrap_or_default()) {
+            let out = run("taskkill", &["/IM", name]);
+            if out.contains("SUCCESS") {
+                sh.say(format!("Closed {name}"));
+            }
+        }
+    }
+    if s.clear_ram {
+        sh.say(match clear_ram(&[EMPTY_WORKING_SETS, PURGE_STANDBY]) {
+            Ok(freed) => format!("Cleared RAM: {} freed, {} now available", gb(freed), gb(avail_ram())),
+            Err(e) => format!("Clear RAM failed: {e}"),
+        });
+    }
+    if s.awake {
+        unsafe { SetThreadExecutionState(0x8000_0003) }; // CONTINUOUS | SYSTEM_REQUIRED | DISPLAY_REQUIRED
+        sh.say("Sleep blocked while boosted");
+    }
+    *sh.status.lock().unwrap() = Status { boosted: true, game: game.map(Into::into) };
+    sh.say("Boost ON");
+}
+
+fn restore(sh: &Shared) {
+    let file = dir().join("previous_scheme.txt");
+    if let Ok(guid) = fs::read_to_string(&file) {
+        run("powercfg", &["/setactive", guid.trim()]);
+        fs::remove_file(file).ok();
+        sh.say("Power plan restored");
+    }
+    unsafe { SetThreadExecutionState(0x8000_0000) }; // back to normal sleep
+    *sh.status.lock().unwrap() = Status::default();
+    sh.say("Boost OFF");
+}
+
+fn launch(g: &Game) -> std::io::Result<()> {
+    match &g.launch {
+        Launch::Steam(id) => Command::new("cmd")
+            .args(["/C", "start", "", &format!("steam://rungameid/{id}")])
+            .creation_flags(NO_WINDOW)
+            .spawn()
+            .map(drop),
+        Launch::Exe(p) => Command::new(p).current_dir(Path::new(p).parent().unwrap_or(Path::new("."))).spawn().map(drop),
+    }
+}
+
+// ---------- UI ----------
+
+#[derive(PartialEq, Clone, Copy)]
+enum Page {
+    Games,
+    Boost,
+    Diagnostics,
+    Settings,
+}
+
+struct App {
+    sh: Arc<Shared>,
+    tx: mpsc::Sender<Cmd>,
+    page: Page,
+    admin: bool,
+    new_game: String,
+    kill_list: String,
+    covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    startup: bool,
+    confirm_stop: Option<String>, // heavy writer whose Stop was clicked once
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 660.0])
+            .with_min_inner_size([720.0, 480.0])
+            .with_title("Game Booster"),
+        ..Default::default()
+    };
+    eframe::run_native("Game Booster", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = BG;
+        v.selection.bg_fill = Color32::from_rgb(0x1b, 0x45, 0x25); // dark green so green text on it stays readable
+        v.widgets.inactive.corner_radius = 6.into();
+        v.widgets.hovered.corner_radius = 6.into();
+        v.widgets.active.corner_radius = 6.into();
+        cc.egui_ctx.set_visuals(v);
+
+        let admin = is_elevated();
+        let sh = Arc::new(Shared {
+            diag: Mutex::default(),
+            diag_visible: Default::default(),
+            log: Mutex::default(),
+            status: Mutex::default(),
+            settings: Mutex::new(Settings::load()),
+            games: Mutex::new(load_games()),
+            ctx: cc.egui_ctx.clone(),
+        });
+        sh.say(format!("Found {} games. {}", sh.games.lock().unwrap().len(), if admin { "Running as admin." } else { "Not admin: Clear RAM will be skipped." }));
+        let (tx, rx) = mpsc::channel();
+        let w = sh.clone();
+        thread::spawn(move || worker(w, rx));
+        let d = sh.clone();
+        thread::spawn(move || diag_loop(d));
+        App {
+            sh,
+            tx,
+            page: Page::Games,
+            admin,
+            new_game: String::new(),
+            kill_list: fs::read_to_string(dir().join("kill_list.txt"))
+                .unwrap_or_else(|_| "# One exe name per line, e.g.\n# OneDrive.exe\n# Spotify.exe\n".into()),
+            covers: Default::default(),
+            startup: startup_enabled(),
+            confirm_stop: None,
+        }
+    }
+
+    /// Decodes a cover image once and caches it (None if it can't be read).
+    fn texture(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+        self.covers
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                let img = image::open(path).ok()?.to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                Some(ctx.load_texture(path, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), Default::default()))
+            })
+            .clone()
+    }
+
+    fn sidebar(&mut self,ui: &mut egui::Ui, st: &Status) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("GAME").color(GREEN).strong().size(26.0));
+        ui.label(RichText::new("BOOSTER").color(Color32::WHITE).strong().size(26.0));
+        ui.add_space(28.0);
+        for (p, label) in [(Page::Games, "Games"), (Page::Boost, "Boost"), (Page::Diagnostics, "Diagnostics"), (Page::Settings, "Settings")] {
+            let text = RichText::new(label).size(17.0).color(if self.page == p { GREEN } else { Color32::LIGHT_GRAY });
+            if ui.add(egui::Button::selectable(self.page == p, text).min_size(vec2(158.0, 38.0))).clicked() {
+                self.page = p;
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(8.0);
+            if self.admin {
+                ui.label(RichText::new("Running as admin").small().color(Color32::GRAY));
+            } else if ui.button("Restart as admin").clicked() {
+                restart_as_admin(&self.sh);
+            }
+            ui.add_space(8.0);
+            let (text, color) = if st.boosted { ("BOOSTED", GREEN) } else { ("IDLE", Color32::GRAY) };
+            egui::Frame::new().stroke(Stroke::new(1.5, color)).corner_radius(14).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.label(RichText::new(format!("● {text}")).color(color).strong());
+            });
+            if let Some(g) = &st.game {
+                ui.label(RichText::new(g).small().color(Color32::GRAY));
+            }
+        });
+    }
+
+    fn games_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("My Games").strong().size(24.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ok = !self.new_game.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new("Add game")).clicked() {
+                    let path = self.new_game.trim().trim_matches('"').to_string();
+                    let mut list = fs::read_to_string(dir().join("games.txt")).unwrap_or_default();
+                    list.push_str(&path);
+                    list.push('\n');
+                    fs::write(dir().join("games.txt"), list).ok();
+                    *self.sh.games.lock().unwrap() = load_games();
+                    self.new_game.clear();
+                }
+                ui.add(TextEdit::singleline(&mut self.new_game).hint_text(r"Add a non-Steam game: C:\Games\game.exe").desired_width(300.0));
+            });
+        });
+        ui.label(RichText::new("Click a game to boost and play. Boost is undone when it closes.").color(Color32::GRAY));
+        ui.add_space(12.0);
+
+        let games = self.sh.games.lock().unwrap().clone();
+        if games.is_empty() {
+            ui.label("No games found. Install a Steam game or add an .exe above.");
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(18.0, 18.0);
+                for g in games {
+                    ui.vertical(|ui| {
+                        ui.set_width(140.0);
+                        let size = vec2(140.0, 210.0);
+                        let tex = g.cover.as_ref().and_then(|c| self.texture(ui.ctx(), c));
+                        let resp = match &tex {
+                            Some(t) => ui.add(egui::Image::new(t).fit_to_exact_size(size).corner_radius(8).sense(Sense::click())),
+                            None => {
+                                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                                ui.painter().rect_filled(rect, 8.0, TILE);
+                                let letter = g.name.chars().next().unwrap_or('?').to_string();
+                                ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::proportional(56.0), GREEN);
+                                resp
+                            }
+                        };
+                        if resp.hovered() {
+                            let p = ui.painter();
+                            p.rect_filled(resp.rect, 8.0, Color32::from_black_alpha(150));
+                            p.rect_stroke(resp.rect, 8.0, Stroke::new(2.0, GREEN), egui::StrokeKind::Inside);
+                            p.text(resp.rect.center(), Align2::CENTER_CENTER, "PLAY", FontId::proportional(24.0), GREEN);
+                        }
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            self.tx.send(Cmd::Play(g.clone())).ok();
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Hide from library").clicked() {
+                                let mut list = fs::read_to_string(dir().join("hidden.txt")).unwrap_or_default();
+                                list += &format!("{}\n", g.dir);
+                                fs::write(dir().join("hidden.txt"), list).ok();
+                                *self.sh.games.lock().unwrap() = load_games();
+                                ui.close();
+                            }
+                        });
+                        ui.add(egui::Label::new(RichText::new(&g.name).strong()).truncate());
+                    });
+                }
+            });
+        });
+    }
+
+    fn boost_page(&mut self, ui: &mut egui::Ui, st: &Status) {
+        ui.heading(RichText::new("Boost").strong().size(24.0));
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let (label, fill) = if st.boosted { ("RESTORE", Color32::from_gray(90)) } else { ("BOOST NOW", GREEN) };
+            let btn = egui::Button::new(RichText::new(label).size(26.0).strong().color(Color32::BLACK))
+                .fill(fill)
+                .corner_radius(36)
+                .min_size(vec2(260.0, 72.0));
+            if ui.add(btn).clicked() {
+                self.tx.send(if st.boosted { Cmd::Restore } else { Cmd::Boost }).ok();
+            }
+            ui.add_space(16.0);
+            ui.label(RichText::new(if st.boosted { "Your PC is boosted." } else { "Boost frees up your PC for gaming." }).size(16.0));
+        });
+        ui.add_space(24.0);
+        ui.label(RichText::new("ACTIVITY").small().strong().color(Color32::GRAY));
+        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
+            ui.monospace(self.sh.log.lock().unwrap().as_str());
+        });
+    }
+
+    fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
+        let d = self.sh.diag.lock().unwrap().clone();
+        let checks = health(&d, self.admin);
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Diagnostics").strong().size(24.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Copy report").clicked() {
+                    ui.ctx().copy_text(report(&d, &checks));
+                    self.sh.say("Diagnostics report copied to clipboard");
+                }
+            });
+        });
+        ui.add_space(16.0);
+        if d.threads == 0 {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Collecting system info ...");
+            });
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.columns(2, |c| {
+                card(&mut c[0], |ui| {
+                    ui.label(RichText::new("CPU").small().strong().color(Color32::GRAY));
+                    ui.label(RichText::new(&d.cpu_name).strong());
+                    ui.label(format!("{} threads", d.threads));
+                    meter(ui, d.cpu / 100.0, format!("{:.0}% used", d.cpu));
+                });
+                card(&mut c[1], |ui| {
+                    ui.label(RichText::new("MEMORY").small().strong().color(Color32::GRAY));
+                    ui.label(RichText::new(format!("{} total", gb(d.mem_total))).strong());
+                    ui.label(format!("{} in use", gb(d.mem_used)));
+                    meter(ui, frac(d.mem_used, d.mem_total), format!("{:.0}% used", 100.0 * frac(d.mem_used, d.mem_total)));
+                });
+                card(&mut c[0], |ui| {
+                    ui.label(RichText::new("GPU / SYSTEM").small().strong().color(Color32::GRAY));
+                    ui.label(RichText::new(&d.gpu).strong());
+                    ui.label(&d.os);
+                    ui.label(format!("Power plan: {}   Uptime: {}", d.plan, uptime(d.uptime_s)));
+                });
+                card(&mut c[1], |ui| {
+                    ui.label(RichText::new("DISK C:").small().strong().color(Color32::GRAY));
+                    ui.label(RichText::new(format!("{} free", gb(d.disk_free))).strong());
+                    ui.label(format!("of {}", gb(d.disk_total)));
+                    let used = d.disk_total.saturating_sub(d.disk_free);
+                    meter(ui, frac(used, d.disk_total), format!("{:.0}% full", 100.0 * frac(used, d.disk_total)));
+                });
+            });
+            card(ui, |ui| {
+                ui.label(RichText::new("HEALTH CHECKS").small().strong().color(Color32::GRAY));
+                for (ok, text) in &checks {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(if *ok { GREEN } else { ORANGE }));
+                        ui.label(text);
+                    });
+                }
+            });
+            ui.columns(2, |c| {
+                card(&mut c[0], |ui| {
+                    ui.label(RichText::new("TOP MEMORY USERS").small().strong().color(Color32::GRAY));
+                    egui::Grid::new("top").num_columns(2).spacing(vec2(40.0, 4.0)).striped(true).show(ui, |ui| {
+                        for (name, bytes) in &d.top {
+                            ui.label(name);
+                            ui.label(format!("{} MB", bytes / (1024 * 1024)));
+                            ui.end_row();
+                        }
+                    });
+                });
+                card(&mut c[1], |ui| {
+                    ui.label(RichText::new("TOP DISK WRITERS").small().strong().color(Color32::GRAY));
+                    if d.writers.is_empty() {
+                        ui.label("Nothing writing right now");
+                    }
+                    egui::Grid::new("writers").num_columns(3).spacing(vec2(24.0, 4.0)).striped(true).show(ui, |ui| {
+                        for (name, rate) in &d.writers {
+                            let heavy = *rate > HEAVY_WRITES;
+                            ui.label(if heavy { RichText::new(name).color(ORANGE) } else { RichText::new(name) });
+                            ui.label(format!("{:.1} MB/s", *rate as f64 / (1024.0 * 1024.0)));
+                            if heavy && !is_protected(name) {
+                                if self.confirm_stop.as_deref() == Some(name.as_str()) {
+                                    let b = ui.button(RichText::new("Confirm force stop").color(ORANGE));
+                                    if b.on_hover_text(format!("Ends every {name}. Unsaved work in it is lost.")).clicked() {
+                                        let out = run("taskkill", &["/IM", name, "/F"]);
+                                        self.sh.say(format!("Stop {name}: {}", out.trim()));
+                                        self.confirm_stop = None;
+                                    }
+                                } else if ui.button("Stop").clicked() {
+                                    self.confirm_stop = Some(name.clone());
+                                }
+                            } else {
+                                ui.label("");
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading(RichText::new("Settings").strong().size(24.0));
+        ui.add_space(16.0);
+        let mut s = *self.sh.settings.lock().unwrap();
+        let before = s;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        card(ui, |ui| {
+            ui.label(RichText::new("WHEN BOOSTING").small().strong().color(Color32::GRAY));
+            ui.add_space(6.0);
+            ui.checkbox(&mut s.power, "Switch to High performance power plan");
+            ui.checkbox(&mut s.close_apps, "Close background apps");
+            if s.close_apps {
+                egui::CollapsingHeader::new("Apps to close (one exe per line)").show(ui, |ui| {
+                    let r = ui.add(TextEdit::multiline(&mut self.kill_list).code_editor().desired_rows(5).desired_width(f32::INFINITY));
+                    if r.changed() {
+                        fs::write(dir().join("kill_list.txt"), &self.kill_list).ok();
+                    }
+                });
+            }
+            ui.checkbox(&mut s.clear_ram, "Clear RAM (needs admin)");
+            ui.checkbox(&mut s.awake, "Keep PC from sleeping");
+        });
+        card(ui, |ui| {
+            ui.label(RichText::new("AUTOMATION").small().strong().color(Color32::GRAY));
+            ui.checkbox(&mut s.auto, "Auto-boost when a library game starts, restore when it closes");
+            if ui.checkbox(&mut self.startup, "Start Game Booster with Windows").changed() {
+                set_startup(self.startup);
+            }
+        });
+        card(ui, |ui| {
+            ui.label(RichText::new("GAME LIBRARY").small().strong().color(Color32::GRAY));
+            ui.horizontal(|ui| {
+                if ui.button("Rescan games").clicked() {
+                    *self.sh.games.lock().unwrap() = load_games();
+                    self.sh.say(format!("Rescanned: {} games", self.sh.games.lock().unwrap().len()));
+                }
+                if ui.button("Edit added games").on_hover_text("games.txt: one .exe path per line").clicked() {
+                    let f = dir().join("games.txt");
+                    if !f.exists() {
+                        fs::write(&f, "").ok();
+                    }
+                    Command::new("notepad").arg(f).spawn().ok();
+                }
+                if ui.button("Unhide all games").clicked() {
+                    fs::remove_file(dir().join("hidden.txt")).ok();
+                    *self.sh.games.lock().unwrap() = load_games();
+                }
+                if ui.button("Open data folder").clicked() {
+                    Command::new("explorer").arg(dir()).spawn().ok();
+                }
+            });
+        });
+        });
+        if s != before {
+            s.save();
+            *self.sh.settings.lock().unwrap() = s;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
+        let st = self.sh.status.lock().unwrap().clone();
+        self.sh.diag_visible.store(self.page == Page::Diagnostics, Relaxed);
+        egui::Panel::left("nav")
+            .resizable(false)
+            .exact_size(190.0)
+            .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(16))
+            .show(root, |ui| self.sidebar(ui, &st));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(24))
+            .show(root, |ui| match self.page {
+                Page::Games => self.games_page(ui),
+                Page::Boost => self.boost_page(ui, &st),
+                Page::Diagnostics => self.diagnostics_page(ui),
+                Page::Settings => self.settings_page(ui),
+            });
+    }
+}
+
+impl Drop for App {
+    // Closing the window while boosted puts the power plan back.
+    fn drop(&mut self) {
+        if self.sh.status.lock().unwrap().boosted {
+            restore(&self.sh);
+        }
+    }
+}
+
+// ---------- diagnostics ----------
+
+fn diag_loop(sh: Arc<Shared>) {
+    // Slow, one-time info first (WMI via PowerShell takes about a second).
+    let info = run(
+        "powershell",
+        &["-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name; (Get-CimInstance Win32_VideoController | % Name) -join ', '; (Get-CimInstance Win32_OperatingSystem).Caption"],
+    );
+    let mut lines = info.lines().map(str::trim);
+    {
+        let mut d = sh.diag.lock().unwrap();
+        d.cpu_name = lines.next().unwrap_or("Unknown CPU").into();
+        d.gpu = lines.next().unwrap_or("Unknown GPU").into();
+        d.os = lines.next().unwrap_or("Windows").into();
+        d.threads = thread::available_parallelism().map_or(1, |n| n.get());
+        // Missing value means Windows' default: Game Mode on.
+        d.game_mode_off = run("reg", &["query", r"HKCU\Software\Microsoft\GameBar", "/v", "AutoGameModeEnabled"]).contains("0x0");
+    }
+    let mut prev = cpu_times();
+    let mut prev_writes = std::collections::HashMap::new();
+    let mut last = std::time::Instant::now();
+    loop {
+        thread::sleep(Duration::from_secs(2));
+        if !sh.diag_visible.load(Relaxed) {
+            prev = cpu_times();
+            prev_writes.clear(); // stale counters would turn minutes of writes into one huge "rate"
+            continue;
+        }
+        let secs = last.elapsed().as_secs_f64();
+        last = std::time::Instant::now();
+        let now = cpu_times();
+        let cpu = cpu_percent(prev, now);
+        prev = now;
+        let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
+        let (mut free, mut total, mut _f) = (0u64, 0u64, 0u64);
+        let root: Vec<u16> = "C:\\\0".encode_utf16().collect();
+        unsafe {
+            GlobalMemoryStatusEx(&mut m);
+            GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, &mut _f);
+        }
+        let plan = parse_plan_name(&run("powercfg", &["/getactivescheme"])).unwrap_or("?").to_string();
+        let (top, writers) = process_stats(&mut prev_writes, secs, 8);
+        let mut d = sh.diag.lock().unwrap();
+        d.cpu = cpu;
+        d.mem_total = m.total_phys;
+        d.mem_used = m.total_phys - m.avail_phys;
+        d.disk_free = free;
+        d.disk_total = total;
+        d.uptime_s = unsafe { GetTickCount64() } / 1000;
+        d.plan = plan;
+        d.top = top;
+        d.writers = writers;
+        drop(d);
+        sh.ctx.request_repaint();
+    }
+}
+
+/// (idle, kernel, user) CPU time; kernel time includes idle time.
+fn cpu_times() -> (u64, u64, u64) {
+    let (mut i, mut k, mut u) = (0, 0, 0);
+    unsafe { GetSystemTimes(&mut i, &mut k, &mut u) };
+    (i, k, u)
+}
+
+fn cpu_percent(a: (u64, u64, u64), b: (u64, u64, u64)) -> f32 {
+    let idle = b.0.saturating_sub(a.0);
+    let total = b.1.saturating_sub(a.1) + b.2.saturating_sub(a.2);
+    if total == 0 { 0.0 } else { 100.0 * (1.0 - idle as f32 / total as f32) }
+}
+
+type ByName = std::collections::HashMap<String, u64>;
+
+/// One pass over all processes: (RAM per exe, disk-write bytes/sec per exe), biggest first.
+/// Processes of the same exe are added together (e.g. every chrome.exe).
+/// `prev` holds each pid's write counter from the last call; rates need two calls.
+/// shortcut: kernel/driver writes show under "System", which we can't open; use Resource Monitor for those.
+fn process_stats(prev: &mut std::collections::HashMap<u32, u64>, secs: f64, n: usize) -> (Vec<(String, u64)>, Vec<(String, u64)>) {
+    let (mut mem, mut writes, mut next) = (ByName::new(), ByName::new(), std::collections::HashMap::new());
+    for pid in pids() {
+        unsafe {
+            let h = OpenProcess(0x1000, 0, pid); // QUERY_LIMITED_INFORMATION
+            if h == 0 {
+                continue;
+            }
+            if let Some(path) = image_path(h) {
+                let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+                let mut pmc = MemCounters { cb: std::mem::size_of::<MemCounters>() as u32, page_faults: 0, peak_ws: 0, ws: 0, rest: [0; 6] };
+                if K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0 {
+                    *mem.entry(name.clone()).or_default() += pmc.ws as u64;
+                }
+                let mut io = [0u64; 6]; // IO_COUNTERS; [4] = WriteTransferCount
+                if GetProcessIoCounters(h, io.as_mut_ptr()) != 0 {
+                    if let Some(&before) = prev.get(&pid) {
+                        *writes.entry(name).or_default() += (io[4].saturating_sub(before) as f64 / secs) as u64;
+                    }
+                    next.insert(pid, io[4]);
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+    *prev = next;
+    writes.retain(|_, rate| *rate > 0);
+    (top(mem, n), top(writes, n))
+}
+
+fn top(m: ByName, n: usize) -> Vec<(String, u64)> {
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
+}
+
+/// Processes the Stop button must never offer: killing them crashes or locks up Windows (or this app).
+fn is_protected(name: &str) -> bool {
+    const CRITICAL: [&str; 14] = [
+        "system", "registry", "memory compression", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
+        "services.exe", "lsass.exe", "svchost.exe", "dwm.exe", "fontdrvhost.exe", "msmpeng.exe", "game-booster.exe",
+    ];
+    CRITICAL.contains(&name.to_lowercase().as_str())
+}
+
+/// Sustained writes above this are abnormal for a background app (about 70 GB an hour).
+const HEAVY_WRITES: u64 = 20 * 1024 * 1024;
+
+fn health(d: &Diag, admin: bool) -> Vec<(bool, String)> {
+    let high = d.plan.contains("High performance") || d.plan.contains("Ultimate");
+    let mem = frac(d.mem_used, d.mem_total);
+    let disk = frac(d.disk_free, d.disk_total);
+    vec![
+        (admin, if admin { "Running as admin".into() } else { "Not running as admin: Clear RAM won't work".into() }),
+        (high, format!("Power plan: {}{}", d.plan, if high { "" } else { " (Boost switches it to High performance)" })),
+        (!d.game_mode_off, if d.game_mode_off { "Windows Game Mode is off".into() } else { "Windows Game Mode is on".into() }),
+        (mem < 0.85, format!("Memory {:.0}% used{}", mem * 100.0, if mem < 0.85 { "" } else { ": close apps or Boost" })),
+        (disk > 0.10, format!("Disk C: {:.0}% free{}", disk * 100.0, if disk > 0.10 { "" } else { ": low space can cause stutter" })),
+        match d.writers.first() {
+            Some((name, rate)) if *rate > HEAVY_WRITES => (false, format!("Heavy disk writes: {name} at {} MB/s", rate / (1024 * 1024))),
+            _ => (true, "Disk writes normal".into()),
+        },
+    ]
+}
+
+fn report(d: &Diag, checks: &[(bool, String)]) -> String {
+    let mut s = format!(
+        "CPU: {} ({} threads), {:.0}% used\nGPU: {}\nOS: {}\nRAM: {} of {} used\nDisk C: {} free of {}\nPower plan: {}\nUptime: {}\n\nChecks:\n",
+        d.cpu_name, d.threads, d.cpu, d.gpu, d.os, gb(d.mem_used), gb(d.mem_total), gb(d.disk_free), gb(d.disk_total), d.plan, uptime(d.uptime_s)
+    );
+    for (ok, t) in checks {
+        s += &format!("  [{}] {t}\n", if *ok { "OK" } else { "!!" });
+    }
+    s += "\nTop memory users:\n";
+    for (n, b) in &d.top {
+        s += &format!("  {n}: {} MB\n", b / (1024 * 1024));
+    }
+    s += "\nTop disk writers:\n";
+    for (n, b) in &d.writers {
+        s += &format!("  {n}: {:.1} MB/s\n", *b as f64 / (1024.0 * 1024.0));
+    }
+    s
+}
+
+fn meter(ui: &mut egui::Ui, f: f32, text: String) {
+    ui.add(egui::ProgressBar::new(f).text(text).fill(if f > 0.85 { ORANGE } else { GREEN.gamma_multiply(0.7) }));
+}
+
+fn frac(a: u64, b: u64) -> f32 {
+    if b == 0 { 0.0 } else { a as f32 / b as f32 }
+}
+
+fn gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn uptime(s: u64) -> String {
+    format!("{}d {}h {}m", s / 86400, s / 3600 % 24, s / 60 % 60)
+}
+
+/// "Power Scheme GUID: ...  (Balanced)" -> "Balanced"
+fn parse_plan_name(s: &str) -> Option<&str> {
+    Some(s.rsplit_once('(')?.1.split(')').next()?.trim())
+}
+
+fn card(ui: &mut egui::Ui,add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(TILE).corner_radius(10).inner_margin(16).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+    ui.add_space(12.0);
+}
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn startup_enabled() -> bool {
+    run("reg", &["query", RUN_KEY, "/v", "GameBooster"]).contains("GameBooster")
+}
+
+fn set_startup(on: bool) {
+    if on {
+        let exe = format!("\"{}\"", env::current_exe().unwrap().display());
+        run("reg", &["add", RUN_KEY, "/v", "GameBooster", "/t", "REG_SZ", "/d", &exe, "/f"]);
+    } else {
+        run("reg", &["delete", RUN_KEY, "/v", "GameBooster", "/f"]);
+    }
+}
+
+fn restart_as_admin(sh: &Shared) {
+    let exe = env::current_exe().unwrap().display().to_string().replace('\'', "''");
+    let ok = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{exe}' -Verb RunAs")])
+        .creation_flags(NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        std::process::exit(0);
+    }
+    sh.say("Admin restart was cancelled.");
+}
+
+// ---------- game discovery ----------
+
+fn load_games() -> Vec<Game> {
+    let mut games = steam_games();
+    for exe in parse_list(&fs::read_to_string(dir().join("games.txt")).unwrap_or_default()) {
+        let p = Path::new(exe);
+        games.push(Game {
+            name: p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.into()),
+            dir: folder(&p.parent().unwrap_or(p).display().to_string()),
+            cover: None,
+            launch: Launch::Exe(exe.into()),
+        });
+    }
+    let hidden = fs::read_to_string(dir().join("hidden.txt")).unwrap_or_default();
+    games.retain(|g| !parse_list(&hidden).contains(&g.dir.as_str()));
+    games.sort_by_key(|g| g.name.to_lowercase());
+    games
+}
+
+fn steam_games() -> Vec<Game> {
+    let out = run("reg", &["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]);
+    let Some(steam) = out.split("REG_SZ").nth(1).map(|s| s.trim().replace('/', "\\")) else { return vec![] };
+    let vdf = fs::read_to_string(Path::new(&steam).join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
+    let mut libs: Vec<String> = vdf.lines().filter_map(|l| vdf_val(l, "path")).collect();
+    if libs.is_empty() {
+        libs.push(steam.clone());
+    }
+    let mut games = vec![];
+    for lib in libs {
+        let Ok(entries) = fs::read_dir(Path::new(&lib).join("steamapps")) else { continue };
+        for e in entries.flatten() {
+            if !e.file_name().to_string_lossy().starts_with("appmanifest_") {
+                continue;
+            }
+            let acf = fs::read_to_string(e.path()).unwrap_or_default();
+            let get = |k| acf.lines().find_map(|l| vdf_val(l, k));
+            let (Some(id), Some(name), Some(inst)) = (get("appid"), get("name"), get("installdir")) else { continue };
+            if ["228980", "431960"].contains(&id.as_str()) {
+                continue; // Steamworks Redistributables and Wallpaper Engine: always running or not games
+            }
+            games.push(Game {
+                name,
+                dir: folder(&format!(r"{lib}\steamapps\common\{inst}")),
+                cover: steam_cover(&steam, &id),
+                launch: Launch::Steam(id),
+            });
+        }
+    }
+    games
+}
+
+/// Steam keeps the portrait cover in appcache\librarycache\<appid>\, sometimes one hashed folder deeper,
+/// named library_600x900.jpg (older) or library_capsule.jpg (newer).
+fn steam_cover(steam: &str, id: &str) -> Option<String> {
+    let d = Path::new(steam).join(r"appcache\librarycache").join(id);
+    let mut dirs = vec![d.clone()];
+    dirs.extend(fs::read_dir(&d).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+    ["library_600x900.jpg", "library_capsule.jpg"]
+        .iter()
+        .flat_map(|name| dirs.iter().map(move |d| d.join(name)))
+        .find(|p| p.exists())
+        .map(|p| p.display().to_string())
+}
+
+// ---------- helpers ----------
+
+fn dir() -> PathBuf {
+    env::current_exe().unwrap().parent().unwrap().to_path_buf()
+}
+
+fn pids() -> Vec<u32> {
+    let mut pids = vec![0u32; 8192];
+    let mut needed = 0u32;
+    unsafe { K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut needed) };
+    pids.truncate(needed as usize / 4);
+    pids
+}
+
+/// Lowercase exe paths of every process we can open.
+fn process_paths() -> Vec<String> {
+    pids()
+        .into_iter()
+        .filter_map(|pid| unsafe {
+            let h = OpenProcess(0x1000, 0, pid); // QUERY_LIMITED_INFORMATION
+            if h == 0 {
+                return None;
+            }
+            let p = image_path(h);
+            CloseHandle(h);
+            p.map(|p| p.to_lowercase())
+        })
+        .collect()
+}
+
+fn image_path(h: isize) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) };
+    (ok != 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+fn run(cmd: &str, args: &[&str]) -> String {
+    Command::new(cmd)
+        .args(args)
+        .creation_flags(NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+        .unwrap_or_default()
+}
+
+/// Normalized folder prefix: lowercase, backslashes, trailing '\' (so "game" doesn't match "game2").
+fn folder(p: &str) -> String {
+    let p = p.replace('/', "\\").to_lowercase();
+    if p.ends_with('\\') { p } else { p + "\\" }
+}
+
+/// One Valve KeyValues line: `"key"		"value"` -> value (with `\\` unescaped).
+fn vdf_val(line: &str, key: &str) -> Option<String> {
+    let p: Vec<&str> = line.trim().split('"').collect();
+    (p.len() >= 4 && p[1].eq_ignore_ascii_case(key)).then(|| p[3].replace(r"\\", r"\"))
+}
+
+/// "Power Scheme GUID: 381b4222-...  (Balanced)" -> "381b4222-..."
+fn parse_scheme(s: &str) -> Option<&str> {
+    s.split("GUID:").nth(1)?.split_whitespace().next()
+}
+
+/// Non-empty, non-# lines.
+fn parse_list(s: &str) -> Vec<&str> {
+    s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsers() {
+        assert_eq!(
+            parse_scheme("Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n"),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+        );
+        assert_eq!(parse_scheme("garbage"), None);
+        assert_eq!(parse_list("# c\n chrome.exe \n\nDiscord.exe"), vec!["chrome.exe", "Discord.exe"]);
+        assert_eq!(vdf_val("\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"", "path").as_deref(), Some(r"D:\SteamLibrary"));
+        assert_eq!(vdf_val("\t\"name\"\t\t\"Portal 2\"", "path"), None);
+        assert_eq!(folder("C:/Games/Foo"), r"c:\games\foo\");
+        assert_eq!(folder(r"C:\Games\Foo\"), r"c:\games\foo\");
+        assert!(!pids().is_empty());
+        assert_eq!(parse_plan_name("Power Scheme GUID: 381b  (Balanced)\r\n"), Some("Balanced"));
+        assert_eq!(cpu_percent((0, 0, 0), (75, 100, 0)), 25.0); // 75 of 100 ticks idle
+        assert_eq!(cpu_percent((5, 5, 5), (5, 5, 5)), 0.0);
+        assert_eq!(uptime(90061), "1d 1h 1m");
+        let mut prev = std::collections::HashMap::new();
+        let (mem, writes) = process_stats(&mut prev, 1.0, 3);
+        assert!(!mem.is_empty() && writes.is_empty() && !prev.is_empty()); // first call: no rates yet
+        let m: ByName = [("a".into(), 1), ("b".into(), 3), ("c".into(), 2)].into();
+        assert_eq!(top(m, 2), vec![("b".to_string(), 3), ("c".to_string(), 2)]);
+        let heavy = Diag { writers: vec![("nvcontainer.exe".into(), 50 * 1024 * 1024)], ..Default::default() };
+        assert!(health(&heavy, true).iter().any(|(ok, t)| !ok && t.contains("nvcontainer.exe at 50 MB/s")));
+        assert!(health(&Diag::default(), true).iter().any(|(ok, t)| *ok && t == "Disk writes normal"));
+        assert!(is_protected("svchost.exe") && is_protected("CSRSS.EXE") && is_protected("System"));
+        assert!(!is_protected("nvcontainer.exe") && !is_protected("SearchIndexer.exe"));
+        assert!(should_purge(2 * GB, 3 * GB));
+        assert!(!should_purge(6 * GB, 3 * GB)); // plenty free
+        assert!(!should_purge(2 * GB, GB / 2)); // nothing worth purging
+        if !is_elevated() {
+            assert!(clear_ram(&[PURGE_STANDBY]).is_err()); // without admin it must say so, not pretend
+        }
+    }
+
+    /// Run from an admin terminal: cargo test -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn clear_ram_as_admin() {
+        assert!(is_elevated(), "run this test from an administrator terminal");
+        let freed = clear_ram(&[EMPTY_WORKING_SETS, PURGE_STANDBY]).expect("clear_ram failed");
+        println!("freed {}", gb(freed));
+        let (free, standby) = mem_lists().expect("mem_lists failed");
+        println!("free {}, standby {}", gb(free), gb(standby));
+        assert!(standby < GB, "standby cache should be nearly empty right after a purge");
+    }
+}

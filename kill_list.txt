@@ -1,0 +1,4 @@
+# Apps to close when boosting (one exe name per line). Copy next to game-booster.exe.
+# OneDrive.exe
+# Spotify.exe
+# Teams.exe
