@@ -734,6 +734,11 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
+        // G-SYNC/VRR makes the focused window flicker when its frame rate swings between idle and full speed,
+        // so redraw every frame (vsync-locked) while focused; unfocused, egui only redraws on changes.
+        if root.ctx().input(|i| i.viewport().focused).unwrap_or(false) {
+            root.ctx().request_repaint();
+        }
         let st = self.sh.status.lock().unwrap().clone();
         self.sh.diag_visible.store(self.page == Page::Diagnostics, Relaxed);
         egui::Panel::left("nav")
