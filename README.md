@@ -38,7 +38,7 @@ It frees up your PC while you play and puts everything back when you stop.
 
 ```powershell
 cargo build --release
-.\target\release\occam.exe
+.\target\release\Occam.exe
 ```
 
 Run the tests:
@@ -51,7 +51,7 @@ cargo test -- --ignored --nocapture
 
 ## Where it keeps its data
 
-Everything is stored as plain text files next to `occam.exe`:
+Everything is stored as plain text files next to `Occam.exe`:
 
 | File | What it holds |
 |------|---------------|

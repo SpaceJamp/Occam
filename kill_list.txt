@@ -1,4 +1,4 @@
-# Apps to close when boosting (one exe name per line). Copy next to occam.exe.
+# Apps to close when boosting (one exe name per line). Copy next to Occam.exe.
 # OneDrive.exe
 # Spotify.exe
 # Teams.exe

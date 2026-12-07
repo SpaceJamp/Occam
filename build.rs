@@ -1,5 +1,5 @@
 // Embeds the icon (Explorer, Start, shortcuts) and, in release builds, the manifest that makes Windows
-// always run occam.exe as admin. Debug builds skip it so `cargo test` works from a normal terminal.
+// always run Occam.exe as admin. Debug builds skip it so `cargo test` works from a normal terminal.
 fn main() {
     println!("cargo:rerun-if-changed=icon.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
