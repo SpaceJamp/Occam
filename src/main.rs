@@ -383,12 +383,19 @@ struct App {
     confirm_stop: Option<String>, // heavy writer whose Stop was clicked once
 }
 
+/// Title-bar and taskbar icon (eframe shows its own logo otherwise).
+fn window_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/icon-256.png")).expect("bundled icon is a valid PNG").to_rgba8();
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
             .with_min_inner_size([720.0, 480.0])
-            .with_title("Occam"),
+            .with_title("Occam")
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native("Occam", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -1135,6 +1142,7 @@ mod tests {
         assert!(health(&Diag::default(), true).iter().any(|(ok, t)| *ok && t == "Disk writes normal"));
         assert!(is_protected("svchost.exe") && is_protected("CSRSS.EXE") && is_protected("System"));
         assert!(!is_protected("nvcontainer.exe") && !is_protected("SearchIndexer.exe"));
+        assert_eq!(window_icon().width, 256);
         assert!(should_purge(2 * GB, 3 * GB));
         assert!(!should_purge(6 * GB, 3 * GB)); // plenty free
         assert!(!should_purge(2 * GB, GB / 2)); // nothing worth purging
