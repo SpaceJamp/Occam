@@ -983,6 +983,7 @@ fn restart_as_admin(sh: &Shared) {
 
 fn load_games() -> Vec<Game> {
     let mut games = steam_games();
+    games.extend(roblox_game());
     for exe in parse_list(&fs::read_to_string(dir().join("games.txt")).unwrap_or_default()) {
         let p = Path::new(exe);
         games.push(Game {
@@ -996,6 +997,20 @@ fn load_games() -> Vec<Game> {
     games.retain(|g| !parse_list(&hidden).contains(&g.dir.as_str()));
     games.sort_by_key(|g| g.name.to_lowercase());
     games
+}
+
+/// Roblox installs every update into a new Versions\version-<hash>\ folder, so the game folder is the
+/// whole Versions folder, and the exe is whatever the roblox-player: link handler points to right now.
+/// shortcut: Roblox Studio also lives under Versions, so it auto-boosts too; split them if that bothers anyone.
+fn roblox_game() -> Option<Game> {
+    let exe = parse_reg_exe(&run("reg", &["query", r"HKCR\roblox-player\shell\open\command", "/ve"]))?;
+    let versions = Path::new(&exe).parent()?.parent()?;
+    Some(Game { name: "Roblox".into(), dir: folder(&versions.display().to_string()), cover: None, launch: Launch::Exe(exe) })
+}
+
+/// `reg query` output `(Default)    REG_SZ    "C:\path\app.exe" %1` -> `C:\path\app.exe`
+fn parse_reg_exe(out: &str) -> Option<String> {
+    Some(out.split("REG_SZ").nth(1)?.split('"').nth(1)?.to_string())
 }
 
 fn steam_games() -> Vec<Game> {
@@ -1143,6 +1158,9 @@ mod tests {
         assert!(is_protected("svchost.exe") && is_protected("CSRSS.EXE") && is_protected("System"));
         assert!(!is_protected("nvcontainer.exe") && !is_protected("SearchIndexer.exe"));
         assert_eq!(window_icon().width, 256);
+        let reg = "\r\nHKEY_CLASSES_ROOT\\roblox-player\\shell\\open\\command\r\n    (Default)    REG_SZ    \"C:\\R\\Versions\\version-1\\RobloxPlayerBeta.exe\" %1\r\n";
+        assert_eq!(parse_reg_exe(reg).as_deref(), Some(r"C:\R\Versions\version-1\RobloxPlayerBeta.exe"));
+        assert_eq!(parse_reg_exe("ERROR: not found"), None);
         assert!(should_purge(2 * GB, 3 * GB));
         assert!(!should_purge(6 * GB, 3 * GB)); // plenty free
         assert!(!should_purge(2 * GB, GB / 2)); // nothing worth purging
