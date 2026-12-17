@@ -64,10 +64,211 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut [u32; 2], win_ini: u32) -> i32;
+    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+    fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+    fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, key: u32) -> i32;
+    fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn RegisterClassW(class: *const WndClass) -> u16;
+    fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, inst: isize, param: *const u8) -> isize;
+    fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn ChangeWindowMessageFilterEx(hwnd: isize, msg: u32, action: u32, info: *mut u8) -> i32;
+    fn LoadImageW(inst: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+    fn TrackPopupMenu(menu: isize, flags: u32, x: i32, y: i32, reserved: i32, hwnd: isize, rect: *const u8) -> i32;
+    fn DestroyMenu(menu: isize) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn GetCursorPos(pt: *mut [i32; 2]) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
 }
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(op: u32, data: *const NotifyIconData) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+}
+
+#[repr(C)]
+struct WndClass {
+    style: u32,
+    wndproc: extern "system" fn(isize, u32, usize, isize) -> isize,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: isize,
+    icon: isize,
+    cursor: isize,
+    background: isize,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
+
+#[repr(C)]
+struct NotifyIconData {
+    size: u32,
+    hwnd: isize,
+    id: u32,
+    flags: u32,
+    callback: u32,
+    icon: isize,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    version: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: [u32; 4],
+    balloon_icon: isize,
+}
+
+const WM_TRAY: u32 = 0x8001; // WM_APP + 1: clicks on the tray icon
+static TRAY: std::sync::OnceLock<(Arc<Shared>, mpsc::Sender<Cmd>)> = std::sync::OnceLock::new();
+static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Adds (op 0, NIM_ADD) or removes (op 2, NIM_DELETE) Occam's tray icon.
+fn tray_icon(hwnd: isize, op: u32) {
+    let mut d: NotifyIconData = unsafe { std::mem::zeroed() };
+    d.size = std::mem::size_of::<NotifyIconData>() as u32;
+    d.hwnd = hwnd;
+    d.id = 1;
+    d.flags = 0x1 | 0x2 | 0x4; // NIF_MESSAGE | NIF_ICON | NIF_TIP
+    d.callback = WM_TRAY;
+    let small = unsafe { GetSystemMetrics(49) }; // SM_CXSMICON
+    d.icon = unsafe { LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, 1, small, small, 0) }; // icon resource 1
+    for (t, c) in d.tip.iter_mut().zip("Occam".encode_utf16()) {
+        *t = c;
+    }
+    unsafe { Shell_NotifyIconW(op, &d) };
+}
+
+extern "system" fn tray_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
+    if let (WM_TRAY, Some((sh, tx))) = (msg, TRAY.get()) {
+        match lp as u32 & 0xFFFF {
+            0x202 => sh.request(&sh.show), // WM_LBUTTONUP: open
+            0x205 => tray_menu(hwnd, sh, tx), // WM_RBUTTONUP
+            _ => {}
+        }
+        return 0;
+    }
+    if msg != 0 && msg == TASKBAR_CREATED.load(Relaxed) {
+        tray_icon(hwnd, 0); // Explorer restarted: add the icon again, or a hidden Occam would be unreachable
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn tray_menu(hwnd: isize, sh: &Shared, tx: &mpsc::Sender<Cmd>) {
+    let boosted = sh.status.lock().unwrap().boosted;
+    let pick = unsafe {
+        let m = CreatePopupMenu();
+        AppendMenuW(m, 0, 1, wide("Open Occam").as_ptr());
+        AppendMenuW(m, 0, 2, wide(if boosted { "Restore" } else { "Boost now" }).as_ptr());
+        AppendMenuW(m, 0x800, 0, std::ptr::null()); // MF_SEPARATOR
+        AppendMenuW(m, 0, 3, wide("Quit").as_ptr());
+        let mut pt = [0; 2];
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd); // without this the menu doesn't close when you click elsewhere
+        let pick = TrackPopupMenu(m, 0x100 | 0x80 | 0x2, pt[0], pt[1], 0, hwnd, std::ptr::null()); // RETURNCMD | NONOTIFY | RIGHTBUTTON
+        PostMessageW(hwnd, 0, 0, 0);
+        DestroyMenu(m);
+        pick
+    };
+    match pick {
+        1 => sh.request(&sh.show),
+        2 => drop(tx.send(if boosted { Cmd::Restore } else { Cmd::Boost })),
+        3 => sh.request(&sh.quit),
+        _ => {}
+    }
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: [i32; 2],
+    private: u32,
+}
+
+/// Tray icon and global hotkeys (Ctrl+Alt+B boosts, Ctrl+Alt+R restores, even while a game has focus),
+/// both served by this thread's message loop.
+fn tray_and_hotkeys(sh: Arc<Shared>, tx: mpsc::Sender<Cmd>) {
+    TRAY.set((sh.clone(), tx.clone())).ok();
+    unsafe {
+        let inst = GetModuleHandleW(std::ptr::null());
+        let class = wide("OccamTray");
+        let wc = WndClass {
+            style: 0,
+            wndproc: tray_proc,
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: inst,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: std::ptr::null(),
+            class_name: class.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        // Never shown; it receives the tray icon's clicks and owns its menu.
+        let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, std::ptr::null());
+        let created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED.store(created, Relaxed);
+        // Occam runs as admin, so Windows would drop these messages from the (non-admin) taskbar.
+        ChangeWindowMessageFilterEx(hwnd, created, 1, std::ptr::null_mut());
+        ChangeWindowMessageFilterEx(hwnd, WM_TRAY, 1, std::ptr::null_mut());
+        if hwnd != 0 {
+            tray_icon(hwnd, 0);
+            TRAY_HWND.store(hwnd, Relaxed);
+        }
+    }
+    const MODS: u32 = 0x1 | 0x2 | 0x4000; // MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
+    for (id, key) in [(1, 'B'), (2, 'R')] {
+        // Registered with no window, so presses arrive in this thread's message queue.
+        if unsafe { RegisterHotKey(0, id, MODS, key as u32) } == 0 {
+            sh.say(format!("Hotkey Ctrl+Alt+{key} is already used by another app"));
+        }
+    }
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+        unsafe { DispatchMessageW(&msg) }; // tray window messages; hotkeys (no window) pass through
+        if msg.message == 0x0312 {
+            // WM_HOTKEY; only act when it changes something, like the Boost button.
+            let boosted = sh.status.lock().unwrap().boosted;
+            let cmd = match msg.wparam {
+                1 if !boosted => Cmd::Boost,
+                2 if boosted => Cmd::Restore,
+                _ => continue,
+            };
+            if tx.send(cmd).is_err() {
+                break;
+            }
+        }
+    }
+}
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const i32, size: u32) -> i32;
+}
+const TOAST_TITLE: &str = "Occam boost";
 const HIGH_PRIORITY: u32 = 0x80;
 const SKF_HOTKEYACTIVE: u32 = 0x4; // the "press Shift 5 times" Sticky Keys popup
 const DEFAULT_SERVICES: &str = "# Windows services to stop while boosted (service names, not display names).\n# Only ones that were running get stopped, and they are started again on restore.\nSysMain\nWSearch\nDiagTrack\nSpooler\nWerSvc\nTrkWks\nPcaSvc\nWMPNetworkSvc\nRemoteRegistry\nFax\n";
+/// Windows telemetry and error-reporting services, paused while boosted.
+const TELEMETRY_SERVICES: &str = "DiagTrack\ndmwappushservice\nWerSvc\n";
 #[link(name = "advapi32")]
 extern "system" {
     fn OpenProcessToken(h: isize, access: u32, token: *mut isize) -> i32;
@@ -184,6 +385,7 @@ struct Settings {
     priority: bool,
     sticky: bool,
     services: bool,
+    telemetry: bool,
 }
 
 impl Settings {
@@ -199,14 +401,15 @@ impl Settings {
             priority: on("priority"),
             sticky: on("sticky"),
             services: s.contains("services=1"), // opt-in: stopping services is the riskiest toggle
+            telemetry: on("telemetry"),
         }
     }
     fn save(&self) {
         let b = |v: bool| v as u8;
         let text = format!(
-            "power={}\nclose_apps={}\nclear_ram={}\nawake={}\nauto={}\npriority={}\nsticky={}\nservices={}\n",
+            "power={}\nclose_apps={}\nclear_ram={}\nawake={}\nauto={}\npriority={}\nsticky={}\nservices={}\ntelemetry={}\n",
             b(self.power), b(self.close_apps), b(self.clear_ram), b(self.awake), b(self.auto),
-            b(self.priority), b(self.sticky), b(self.services)
+            b(self.priority), b(self.sticky), b(self.services), b(self.telemetry)
         );
         fs::write(dir().join("settings.txt"), text).ok();
     }
@@ -244,10 +447,18 @@ struct Shared {
     settings: Mutex<Settings>,
     games: Mutex<Vec<Game>>,
     toast: Mutex<Option<(bool, std::time::Instant)>>, // (boost on?, when) for the on-screen popup
+    show: std::sync::atomic::AtomicBool, // tray asked to open the window
+    quit: std::sync::atomic::AtomicBool, // tray asked to quit
     ctx: egui::Context,
 }
 
 impl Shared {
+    /// Sets a flag for the UI thread and wakes it (it also runs while the window is hidden).
+    fn request(&self, flag: &std::sync::atomic::AtomicBool) {
+        flag.store(true, Relaxed);
+        self.ctx.request_repaint();
+    }
+
     fn say(&self, s: impl AsRef<str>) {
         let mut l = self.log.lock().unwrap();
         l.push_str(s.as_ref());
@@ -260,6 +471,7 @@ enum Cmd {
     Boost,
     Restore,
     Play(Game),
+    Quit, // restore if boosted, then stop (no more auto-boosting while the app closes)
 }
 
 // ---------- worker: does all boosting, watches for games ----------
@@ -277,6 +489,12 @@ fn worker(sh: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
             Ok(Cmd::Restore) => {
                 restore(&sh);
                 skip = watching.take().map(|w| w.0);
+            }
+            Ok(Cmd::Quit) => {
+                if sh.status.lock().unwrap().boosted {
+                    restore(&sh);
+                }
+                break;
             }
             Ok(Cmd::Play(g)) => {
                 if !sh.status.lock().unwrap().boosted {
@@ -375,9 +593,17 @@ fn boost(sh: &Shared, game: Option<&str>) {
             sh.say("Sticky Keys shortcut off");
         }
     }
+    let mut list = String::new();
     if s.services {
-        let list = fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into());
+        list += &fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into());
+        list.push('\n');
+    }
+    if s.telemetry {
+        list += TELEMETRY_SERVICES;
+    }
+    if !list.is_empty() {
         let mut stopped = fs::read_to_string(dir().join("stopped_services.txt")).unwrap_or_default();
+        // A name in both lists is only stopped once: the second time it's no longer running.
         for name in parse_list(&list) {
             if run("sc", &["query", name]).contains("RUNNING") && !run("sc", &["stop", name]).contains("FAILED") {
                 stopped.push_str(name);
@@ -415,8 +641,9 @@ fn restore(sh: &Shared) {
         }
         fs::remove_file(file).ok();
     }
-    *sh.status.lock().unwrap() = Status::default();
+    // Popup before status: closing the app waits for "not boosted and no popup", so the popup must already be up.
     *sh.toast.lock().unwrap() = Some((false, std::time::Instant::now()));
+    *sh.status.lock().unwrap() = Status::default();
     sh.say("Boost OFF");
 }
 
@@ -452,6 +679,8 @@ struct App {
     covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     startup: bool,
     confirm_stop: Option<String>, // heavy writer whose Stop was clicked once
+    toast_hwnd: isize,            // hologram window, once found and set up (0 = not yet)
+    quitting: Option<std::time::Instant>, // close was requested while boosted; restoring before exit
 }
 
 /// Title-bar and taskbar icon (eframe shows its own logo otherwise).
@@ -471,10 +700,13 @@ fn main() -> eframe::Result {
             .with_inner_size([1000.0, 660.0])
             .with_min_inner_size([720.0, 480.0])
             .with_title("Occam")
-            .with_icon(window_icon()),
+            .with_icon(window_icon())
+            .with_visible(!env::args().any(|a| a == "--tray")), // Start with Windows opens in the tray
         ..Default::default()
     };
-    eframe::run_native("Occam", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let r = eframe::run_native("Occam", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    tray_icon(TRAY_HWND.load(Relaxed), 2); // NIM_DELETE, so no dead icon lingers in the tray
+    r
 }
 
 impl App {
@@ -496,6 +728,8 @@ impl App {
             settings: Mutex::new(Settings::load()),
             games: Mutex::new(load_games()),
             toast: Mutex::default(),
+            show: Default::default(),
+            quit: Default::default(),
             ctx: cc.egui_ctx.clone(),
         });
         sh.say(format!("Found {} games. {}", sh.games.lock().unwrap().len(), if admin { "Running as admin." } else { "Not admin: Clear RAM will be skipped." }));
@@ -507,6 +741,8 @@ impl App {
         }
         let w = sh.clone();
         thread::spawn(move || worker(w, rx));
+        let (h, htx) = (sh.clone(), tx.clone());
+        thread::spawn(move || tray_and_hotkeys(h, htx));
         let d = sh.clone();
         thread::spawn(move || diag_loop(d));
         App {
@@ -519,8 +755,17 @@ impl App {
                 .unwrap_or_else(|_| "# One exe name per line, e.g.\n# OneDrive.exe\n# Spotify.exe\n".into()),
             services: fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into()),
             covers: Default::default(),
-            startup: startup_enabled(),
+            startup: {
+                let on = startup_enabled();
+                // Start-up tasks from older versions open the window: re-register them to start in the tray.
+                if on && !run("schtasks", &["/query", "/tn", "Occam", "/xml"]).contains("--tray") {
+                    thread::spawn(|| set_startup(true));
+                }
+                on
+            },
             confirm_stop: None,
+            toast_hwnd: 0,
+            quitting: None,
         }
     }
 
@@ -645,7 +890,10 @@ impl App {
                 self.tx.send(if st.boosted { Cmd::Restore } else { Cmd::Boost }).ok();
             }
             ui.add_space(16.0);
-            ui.label(RichText::new(if st.boosted { "Your PC is boosted." } else { "Boost frees up your PC for gaming." }).size(16.0));
+            ui.vertical(|ui| {
+                ui.label(RichText::new(if st.boosted { "Your PC is boosted." } else { "Boost frees up your PC for gaming." }).size(16.0));
+                ui.label(RichText::new("Hotkeys: Ctrl+Alt+B boost, Ctrl+Alt+R restore").color(Color32::GRAY));
+            });
         });
         ui.add_space(24.0);
         ui.label(RichText::new("ACTIVITY").small().strong().color(Color32::GRAY));
@@ -777,6 +1025,8 @@ impl App {
             ui.checkbox(&mut s.awake, "Keep PC from sleeping");
             ui.checkbox(&mut s.priority, "Run the game at High priority");
             ui.checkbox(&mut s.sticky, "Turn off the Sticky Keys shortcut (Shift ×5)");
+            ui.checkbox(&mut s.telemetry, "Pause Windows telemetry and error reporting")
+                .on_hover_text("Stops DiagTrack, dmwappushservice and WerSvc while boosted, starts them again on restore");
             ui.checkbox(&mut s.services, "Stop Windows services")
                 .on_hover_text("Stops the listed services that are running and starts them again on restore");
             if s.services {
@@ -832,6 +1082,18 @@ impl App {
 }
 
 impl eframe::App for App {
+    // Clear to see-through so the hologram window shows the screen behind it (the main window is all panels anyway).
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    // Close handling lives here, not in `ui`: eframe also runs `logic` (and only `logic`) while the window is
+    // minimized or hidden, and decides on a close request in that pass.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let st = self.sh.status.lock().unwrap().clone();
+        self.closing(ctx, &st);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
         // G-SYNC/VRR makes the focused window flicker when its frame rate swings between idle and full speed,
         // so redraw every frame (vsync-locked) while focused; unfocused, egui only redraws on changes.
@@ -858,19 +1120,76 @@ impl eframe::App for App {
 }
 
 impl App {
-    /// Small "BOOST ON/OFF" popup at the top of the screen for 2 seconds, over the game.
+    /// X (or taskbar Close, Task Manager's End task) hides Occam to the tray; boosting carries on.
+    /// Quit (tray menu, or X when there's no tray icon) restores if boosted, lets the "BOOST OFF" hologram
+    /// play out, then really closes.
+    fn closing(&mut self, ctx: &egui::Context, st: &Status) {
+        let has_tray = TRAY_HWND.load(Relaxed) != 0;
+        let mut quit = self.sh.quit.swap(false, Relaxed);
+        if ctx.input(|i| i.viewport().close_requested()) && self.quitting.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            quit |= !has_tray;
+        }
+        if self.sh.show.swap(false, Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if quit && self.quitting.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.tx.send(Cmd::Quit).ok();
+            self.quitting = Some(std::time::Instant::now());
+        }
+        // eframe skips `ui` for a hidden window, and `ui` is what draws the popup: ask for it each frame.
+        if self.sh.toast.lock().unwrap().is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+        if let Some(at) = self.quitting {
+            ctx.request_repaint();
+            let done = !st.boosted && self.sh.toast.lock().unwrap().is_none();
+            // 20 s cap in case restoring hangs (e.g. a service that won't start).
+            if done || at.elapsed() > Duration::from_secs(20) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// "BOOST ON/OFF" hologram at the top of the screen for ~2 seconds, over the game: fades in, flickers, fades out.
     fn toast(&mut self, ctx: &egui::Context) {
+        const SHOW: f32 = 2.8;
         let Some((on, at)) = *self.sh.toast.lock().unwrap() else { return };
-        let left = Duration::from_secs(2).saturating_sub(at.elapsed());
-        if left.is_zero() {
+        let t = at.elapsed().as_secs_f32();
+        if t >= SHOW {
             *self.sh.toast.lock().unwrap() = None;
+            self.toast_hwnd = 0;
             return;
         }
-        ctx.request_repaint_after(left);
-        let size = vec2(230.0, 56.0);
+        // The window is created hidden. Once it exists: turn off Windows' open/close animation (the "zoom out
+        // from somewhere" effect) and make it a layered window, then show it.
+        if self.toast_hwnd == 0 {
+            let title: Vec<u16> = TOAST_TITLE.encode_utf16().chain([0]).collect();
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if hwnd != 0 {
+                unsafe {
+                    DwmSetWindowAttribute(hwnd, 3, &1, 4); // DWMWA_TRANSITIONS_FORCEDISABLED = TRUE
+                    SetWindowLongPtrW(hwnd, -20, GetWindowLongPtrW(hwnd, -20) | 0x80000); // GWL_EXSTYLE |= WS_EX_LAYERED
+                }
+                self.toast_hwnd = hwnd;
+            }
+        }
+        ctx.request_repaint(); // animate every frame while it's up
+        let alpha = hologram_alpha(t, SHOW);
+        if self.toast_hwnd != 0 {
+            // Windows fades the whole window, and pure black (the cleared background) is see-through.
+            // The Vulkan surface itself can't show what's behind it, so its own alpha isn't enough.
+            unsafe { SetLayeredWindowAttributes(self.toast_hwnd, 0, (alpha * 255.0) as u8, 0x1 | 0x2) }; // LWA_COLORKEY | LWA_ALPHA
+        }
+        let size = vec2(300.0, 80.0);
         let screen_w = ctx.input(|i| i.viewport().monitor_size).map_or(1920.0, |s| s.x);
         let builder = egui::ViewportBuilder::default()
-            .with_title("Occam boost")
+            .with_title(TOAST_TITLE)
+            .with_visible(self.toast_hwnd != 0)
             .with_inner_size(size)
             .with_position([(screen_w - size.x) / 2.0, 24.0])
             .with_decorations(false)
@@ -879,15 +1198,42 @@ impl App {
             .with_taskbar(false)
             .with_active(false) // never take focus: that would minimize a fullscreen game
             .with_mouse_passthrough(true);
-        let (color, text) = if on { (GREEN, "⚡ BOOST ON") } else { (Color32::GRAY, "BOOST OFF") };
+        let (accent, text) = if on { (GREEN, "⚡ BOOST ON") } else { (Color32::from_rgb(0x9a, 0xa4, 0xb0), "BOOST OFF") };
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("toast"), builder, |ui, _| {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(2.0, color)))
-                .show(ui, |ui| {
-                    ui.centered_and_justified(|ui| ui.label(RichText::new(text).size(22.0).strong().color(color)));
-                });
+            let r = ui.max_rect().shrink(2.0);
+            let p = ui.painter();
+            p.rect_filled(r, 10.0, Color32::from_rgb(6, 24, 14)); // must not be pure black: that's the see-through key
+            p.rect_stroke(r, 10.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+            p.rect_stroke(r.shrink(3.0), 8.0, Stroke::new(1.0, accent.gamma_multiply(0.25)), egui::StrokeKind::Inside); // inner glow
+            let sweep = r.top() + (t * 0.9).fract() * r.height(); // bright band scanning down
+            p.rect_filled(egui::Rect::from_x_y_ranges(r.x_range(), sweep..=(sweep + 8.0).min(r.bottom())), 0.0, accent.gamma_multiply(0.15));
+            let font = FontId::proportional(26.0);
+            for (d, a) in [(2.5, 0.12), (1.2, 0.3)] {
+                for off in [vec2(d, 0.0), vec2(-d, 0.0), vec2(0.0, d), vec2(0.0, -d)] {
+                    p.text(r.center() + off, Align2::CENTER_CENTER, text, font.clone(), accent.gamma_multiply(a));
+                }
+            }
+            p.text(r.center(), Align2::CENTER_CENTER, text, font, Color32::WHITE.lerp_to_gamma(accent, 0.55));
+            let mut y = r.top() + 1.0;
+            while y < r.bottom() {
+                p.hline(r.x_range(), y, Stroke::new(1.0, Color32::from_black_alpha(60))); // scanlines
+                y += 3.0;
+            }
         });
     }
+}
+
+/// Opacity of the hologram at `t` seconds of `show`: eased 0.4 s fade in, eased 0.7 s fade out ending
+/// 0.25 s before `show` (so the last frames on screen are fully transparent before the window closes),
+/// and a light flicker while it's up.
+fn hologram_alpha(t: f32, show: f32) -> f32 {
+    let smooth = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let fade = smooth(t / 0.4) * smooth((show - 0.25 - t) / 0.7);
+    let flicker = 0.92 + 0.08 * (t * 47.0).sin() * (t * 13.0).sin();
+    fade * flicker
 }
 
 impl Drop for App {
@@ -1102,7 +1448,7 @@ fn set_startup(on: bool) {
     if on {
         let exe = env::current_exe().unwrap().display().to_string().replace('\'', "''");
         let script = format!(
-            "$a = New-ScheduledTaskAction -Execute '{exe}'; \
+            "$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '--tray'; \
              $t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
              $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive; \
              $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; \
@@ -1317,6 +1663,15 @@ mod tests {
         assert!(!should_purge(6 * GB, 3 * GB)); // plenty free
         assert!(!should_purge(2 * GB, GB / 2)); // nothing worth purging
         assert_eq!(parse_list(DEFAULT_SERVICES).len(), 10);
+        assert_eq!(parse_list(TELEMETRY_SERVICES), vec!["DiagTrack", "dmwappushservice", "WerSvc"]);
+        assert_eq!(std::mem::size_of::<Msg>(), 48); // Win32 MSG on 64-bit
+        assert_eq!(std::mem::size_of::<NotifyIconData>(), 976); // NOTIFYICONDATAW on 64-bit
+        assert_eq!(std::mem::size_of::<WndClass>(), 72); // WNDCLASSW on 64-bit
+        assert_eq!(hologram_alpha(0.0, 2.8), 0.0); // starts invisible
+        assert!(hologram_alpha(0.2, 2.8) < hologram_alpha(0.35, 2.8)); // still fading in
+        assert!(hologram_alpha(1.2, 2.8) > 0.8); // fully up mid-way (minus flicker)
+        assert!(hologram_alpha(2.2, 2.8) < hologram_alpha(1.9, 2.8)); // fading out
+        assert_eq!(hologram_alpha(2.6, 2.8), 0.0); // fully gone before the window closes
         assert_eq!(raise_priority(r"z:\no such game\"), 0);
         if !is_elevated() {
             assert!(clear_ram(&[PURGE_STANDBY]).is_err()); // without admin it must say so, not pretend

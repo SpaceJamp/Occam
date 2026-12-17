@@ -16,7 +16,11 @@ It frees up your PC while you play and puts everything back when you stop.
   - Keep the PC from sleeping.
   - Run the game at High priority.
   - Turn off the Sticky Keys shortcut (pressing Shift five times), so it can't pop up mid-game.
+  - Pause Windows telemetry and error reporting (the DiagTrack, dmwappushservice and WerSvc services), started again on restore.
   - Stop Windows services from your list (off by default). Only services that were running get stopped, and they are started again on restore.
+- **Hotkeys**: Ctrl+Alt+B boosts and Ctrl+Alt+R restores, even while a game has focus.
+- **Tray**: closing the window hides Occam to the tray, where auto-boost keeps running. Right-click the tray icon to boost, restore or quit. Start with Windows opens it in the tray.
+- **Boost popup**: a small hologram fades in at the top of the screen when a boost turns on or off.
 - **Auto-boost**: boosts when a game from your library starts, even if you start it from Steam. Restores when the game closes.
 - **Diagnostics**: live CPU, memory and disk usage, plus health checks. Shows which programs use the most RAM and which write the most to disk, and lets you stop a program that writes heavily (you confirm first). Copy everything as a text report.
 - **Settings**: start with Windows, rescan the library, unhide games.
