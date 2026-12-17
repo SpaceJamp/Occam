@@ -491,6 +491,11 @@ impl App {
         });
         sh.say(format!("Found {} games. {}", sh.games.lock().unwrap().len(), if admin { "Running as admin." } else { "Not admin: Clear RAM will be skipped." }));
         let (tx, rx) = mpsc::channel();
+        // Occam isn't boosting yet, so any saved boost state means a crash left changes behind: undo them.
+        if ["previous_scheme.txt", "stopped_services.txt", "sticky_keys.txt"].iter().any(|f| dir().join(f).exists()) {
+            sh.say("Last boost wasn't restored (Occam closed or crashed while boosted). Restoring now.");
+            tx.send(Cmd::Restore).ok();
+        }
         let w = sh.clone();
         thread::spawn(move || worker(w, rx));
         let d = sh.clone();
