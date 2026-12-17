@@ -58,7 +58,16 @@ struct MemCounters {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> isize;
+    fn GetPriorityClass(h: isize) -> u32;
+    fn SetPriorityClass(h: isize, class: u32) -> i32;
 }
+#[link(name = "user32")]
+extern "system" {
+    fn SystemParametersInfoW(action: u32, param: u32, pv: *mut [u32; 2], win_ini: u32) -> i32;
+}
+const HIGH_PRIORITY: u32 = 0x80;
+const SKF_HOTKEYACTIVE: u32 = 0x4; // the "press Shift 5 times" Sticky Keys popup
+const DEFAULT_SERVICES: &str = "# Windows services to stop while boosted (service names, not display names).\n# Only ones that were running get stopped, and they are started again on restore.\nSysMain\nWSearch\nDiagTrack\nSpooler\nWerSvc\nTrkWks\nPcaSvc\nWMPNetworkSvc\nRemoteRegistry\nFax\n";
 #[link(name = "advapi32")]
 extern "system" {
     fn OpenProcessToken(h: isize, access: u32, token: *mut isize) -> i32;
@@ -172,19 +181,32 @@ struct Settings {
     clear_ram: bool,
     awake: bool,
     auto: bool,
+    priority: bool,
+    sticky: bool,
+    services: bool,
 }
 
 impl Settings {
     fn load() -> Self {
         let s = fs::read_to_string(dir().join("settings.txt")).unwrap_or_default();
         let on = |k: &str| !s.contains(&format!("{k}=0"));
-        Settings { power: on("power"), close_apps: on("close_apps"), clear_ram: on("clear_ram"), awake: on("awake"), auto: on("auto") }
+        Settings {
+            power: on("power"),
+            close_apps: on("close_apps"),
+            clear_ram: on("clear_ram"),
+            awake: on("awake"),
+            auto: on("auto"),
+            priority: on("priority"),
+            sticky: on("sticky"),
+            services: s.contains("services=1"), // opt-in: stopping services is the riskiest toggle
+        }
     }
     fn save(&self) {
         let b = |v: bool| v as u8;
         let text = format!(
-            "power={}\nclose_apps={}\nclear_ram={}\nawake={}\nauto={}\n",
-            b(self.power), b(self.close_apps), b(self.clear_ram), b(self.awake), b(self.auto)
+            "power={}\nclose_apps={}\nclear_ram={}\nawake={}\nauto={}\npriority={}\nsticky={}\nservices={}\n",
+            b(self.power), b(self.close_apps), b(self.clear_ram), b(self.awake), b(self.auto),
+            b(self.priority), b(self.sticky), b(self.services)
         );
         fs::write(dir().join("settings.txt"), text).ok();
     }
@@ -284,6 +306,13 @@ fn worker(sh: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
                 if let Some((d, seen)) = &mut watching {
                     if running(d) {
                         *seen = true;
+                        // Every tick, so helper processes the game spawns later get raised too.
+                        if sh.settings.lock().unwrap().priority {
+                            let n = raise_priority(d);
+                            if n > 0 {
+                                sh.say(format!("Game priority: High ({n} process{})", if n == 1 { "" } else { "es" }));
+                            }
+                        }
                     } else if *seen {
                         sh.say("Game closed.");
                         restore(&sh);
@@ -334,6 +363,30 @@ fn boost(sh: &Shared, game: Option<&str>) {
         unsafe { SetThreadExecutionState(0x8000_0003) }; // CONTINUOUS | SYSTEM_REQUIRED | DISPLAY_REQUIRED
         sh.say("Sleep blocked while boosted");
     }
+    if s.sticky {
+        let mut sk = [8u32, 0]; // STICKYKEYS { cbSize, dwFlags }
+        let file = dir().join("sticky_keys.txt");
+        if unsafe { SystemParametersInfoW(0x3A, 8, &mut sk, 0) } != 0 && sk[1] & SKF_HOTKEYACTIVE != 0 && !file.exists() {
+            fs::write(&file, sk[1].to_string()).ok();
+            sk[1] &= !SKF_HOTKEYACTIVE;
+            // win_ini 0: change only this session, so a crash or reboot brings the shortcut back anyway.
+            unsafe { SystemParametersInfoW(0x3B, 8, &mut sk, 0) };
+            sh.say("Sticky Keys shortcut off");
+        }
+    }
+    if s.services {
+        let list = fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into());
+        let mut stopped = fs::read_to_string(dir().join("stopped_services.txt")).unwrap_or_default();
+        for name in parse_list(&list) {
+            if run("sc", &["query", name]).contains("RUNNING") && !run("sc", &["stop", name]).contains("FAILED") {
+                stopped.push_str(name);
+                stopped.push('\n');
+                sh.say(format!("Stopped service {name}"));
+            }
+        }
+        // Saved to disk so the services still come back after a crash (on the next Restore).
+        fs::write(dir().join("stopped_services.txt"), stopped).ok();
+    }
     *sh.status.lock().unwrap() = Status { boosted: true, game: game.map(Into::into) };
     sh.say("Boost ON");
 }
@@ -346,6 +399,20 @@ fn restore(sh: &Shared) {
         sh.say("Power plan restored");
     }
     unsafe { SetThreadExecutionState(0x8000_0000) }; // back to normal sleep
+    let file = dir().join("sticky_keys.txt");
+    if let Some(flags) = fs::read_to_string(&file).ok().and_then(|f| f.trim().parse().ok()) {
+        unsafe { SystemParametersInfoW(0x3B, 8, &mut [8, flags], 0) };
+        fs::remove_file(file).ok();
+        sh.say("Sticky Keys shortcut restored");
+    }
+    let file = dir().join("stopped_services.txt");
+    if let Ok(list) = fs::read_to_string(&file) {
+        for name in parse_list(&list) {
+            run("sc", &["start", name]);
+            sh.say(format!("Started service {name}"));
+        }
+        fs::remove_file(file).ok();
+    }
     *sh.status.lock().unwrap() = Status::default();
     sh.say("Boost OFF");
 }
@@ -378,6 +445,7 @@ struct App {
     admin: bool,
     new_game: String,
     kill_list: String,
+    services: String,
     covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     startup: bool,
     confirm_stop: Option<String>, // heavy writer whose Stop was clicked once
@@ -435,6 +503,7 @@ impl App {
             new_game: String::new(),
             kill_list: fs::read_to_string(dir().join("kill_list.txt"))
                 .unwrap_or_else(|_| "# One exe name per line, e.g.\n# OneDrive.exe\n# Spotify.exe\n".into()),
+            services: fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into()),
             covers: Default::default(),
             startup: startup_enabled(),
             confirm_stop: None,
@@ -692,6 +761,18 @@ impl App {
             }
             ui.checkbox(&mut s.clear_ram, "Clear RAM");
             ui.checkbox(&mut s.awake, "Keep PC from sleeping");
+            ui.checkbox(&mut s.priority, "Run the game at High priority");
+            ui.checkbox(&mut s.sticky, "Turn off the Sticky Keys shortcut (Shift ×5)");
+            ui.checkbox(&mut s.services, "Stop Windows services")
+                .on_hover_text("Stops the listed services that are running and starts them again on restore");
+            if s.services {
+                egui::CollapsingHeader::new("Services to stop (one service name per line)").show(ui, |ui| {
+                    let r = ui.add(TextEdit::multiline(&mut self.services).code_editor().desired_rows(5).desired_width(f32::INFINITY));
+                    if r.changed() {
+                        fs::write(dir().join("services.txt"), &self.services).ok();
+                    }
+                });
+            }
         });
         card(ui, |ui| {
             ui.label(RichText::new("AUTOMATION").small().strong().color(Color32::GRAY));
@@ -1094,6 +1175,23 @@ fn process_paths() -> Vec<String> {
         .collect()
 }
 
+/// Set every process running from `game_dir` to High priority; returns how many were changed.
+fn raise_priority(game_dir: &str) -> usize {
+    pids()
+        .into_iter()
+        .filter(|&pid| unsafe {
+            let h = OpenProcess(0x1200, 0, pid); // QUERY_LIMITED_INFORMATION | SET_INFORMATION
+            if h == 0 {
+                return false; // anti-cheat protected games refuse this; nothing to do
+            }
+            let ours = image_path(h).is_some_and(|p| p.to_lowercase().starts_with(game_dir));
+            let changed = ours && GetPriorityClass(h) != HIGH_PRIORITY && SetPriorityClass(h, HIGH_PRIORITY) != 0;
+            CloseHandle(h);
+            changed
+        })
+        .count()
+}
+
 fn image_path(h: isize) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut n = buf.len() as u32;
@@ -1170,6 +1268,8 @@ mod tests {
         assert!(should_purge(2 * GB, 3 * GB));
         assert!(!should_purge(6 * GB, 3 * GB)); // plenty free
         assert!(!should_purge(2 * GB, GB / 2)); // nothing worth purging
+        assert_eq!(parse_list(DEFAULT_SERVICES).len(), 10);
+        assert_eq!(raise_priority(r"z:\no such game\"), 0);
         if !is_elevated() {
             assert!(clear_ram(&[PURGE_STANDBY]).is_err()); // without admin it must say so, not pretend
         }

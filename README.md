@@ -22,6 +22,9 @@ It frees up your PC while you play and puts everything back when you stop.
   - Close background apps from your list. They get a normal close request, so they can save first.
   - Clear RAM: empties working sets and the standby cache. While boosted, it purges the standby cache again whenever free memory gets low. Needs admin.
   - Keep the PC from sleeping.
+  - Run the game at High priority.
+  - Turn off the Sticky Keys shortcut (pressing Shift five times), so it can't pop up mid-game.
+  - Stop Windows services from your list (off by default). Only services that were running get stopped, and they are started again on restore.
 - **Auto-boost**: boosts when a game from your library starts, even if you start it from Steam. Restores when the game closes.
 - **Diagnostics**: live CPU, memory and disk usage, plus health checks. Shows which programs use the most RAM and which write the most to disk, and lets you stop a program that writes heavily (you confirm first). Copy everything as a text report.
 - **Settings**: start with Windows, rescan the library, unhide games.
@@ -58,6 +61,9 @@ Everything is stored as plain text files next to `Occam.exe`:
 | `games.txt` | Games you added yourself, one `.exe` path per line |
 | `hidden.txt` | Games you hid from the library |
 | `previous_scheme.txt` | Your power plan before boosting (deleted after restore) |
+| `services.txt` | Services to stop when boosting, one service name per line |
+| `stopped_services.txt` | Services Occam stopped, to start again on restore (deleted after restore) |
+| `sticky_keys.txt` | Your Sticky Keys setting before boosting (deleted after restore) |
 
 *Start with Windows* creates an `Occam` task in Task Scheduler that starts it as admin when you sign in, without a UAC prompt.
 
