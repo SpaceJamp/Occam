@@ -243,6 +243,7 @@ struct Shared {
     status: Mutex<Status>,
     settings: Mutex<Settings>,
     games: Mutex<Vec<Game>>,
+    toast: Mutex<Option<(bool, std::time::Instant)>>, // (boost on?, when) for the on-screen popup
     ctx: egui::Context,
 }
 
@@ -388,6 +389,7 @@ fn boost(sh: &Shared, game: Option<&str>) {
         fs::write(dir().join("stopped_services.txt"), stopped).ok();
     }
     *sh.status.lock().unwrap() = Status { boosted: true, game: game.map(Into::into) };
+    *sh.toast.lock().unwrap() = Some((true, std::time::Instant::now()));
     sh.say("Boost ON");
 }
 
@@ -414,6 +416,7 @@ fn restore(sh: &Shared) {
         fs::remove_file(file).ok();
     }
     *sh.status.lock().unwrap() = Status::default();
+    *sh.toast.lock().unwrap() = Some((false, std::time::Instant::now()));
     sh.say("Boost OFF");
 }
 
@@ -458,7 +461,12 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    use eframe::egui_wgpu::{wgpu, WgpuConfiguration, WgpuSetupCreateNew};
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    // Vulkan unless WGPU_BACKEND says otherwise (wgpu alone would pick DirectX 12 on Windows).
+    setup.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN);
     let options = eframe::NativeOptions {
+        wgpu_options: WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
             .with_min_inner_size([720.0, 480.0])
@@ -487,6 +495,7 @@ impl App {
             status: Mutex::default(),
             settings: Mutex::new(Settings::load()),
             games: Mutex::new(load_games()),
+            toast: Mutex::default(),
             ctx: cc.egui_ctx.clone(),
         });
         sh.say(format!("Found {} games. {}", sh.games.lock().unwrap().len(), if admin { "Running as admin." } else { "Not admin: Clear RAM will be skipped." }));
@@ -844,6 +853,40 @@ impl eframe::App for App {
                 Page::Diagnostics => self.diagnostics_page(ui),
                 Page::Settings => self.settings_page(ui),
             });
+        self.toast(root.ctx());
+    }
+}
+
+impl App {
+    /// Small "BOOST ON/OFF" popup at the top of the screen for 2 seconds, over the game.
+    fn toast(&mut self, ctx: &egui::Context) {
+        let Some((on, at)) = *self.sh.toast.lock().unwrap() else { return };
+        let left = Duration::from_secs(2).saturating_sub(at.elapsed());
+        if left.is_zero() {
+            *self.sh.toast.lock().unwrap() = None;
+            return;
+        }
+        ctx.request_repaint_after(left);
+        let size = vec2(230.0, 56.0);
+        let screen_w = ctx.input(|i| i.viewport().monitor_size).map_or(1920.0, |s| s.x);
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Occam boost")
+            .with_inner_size(size)
+            .with_position([(screen_w - size.x) / 2.0, 24.0])
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_active(false) // never take focus: that would minimize a fullscreen game
+            .with_mouse_passthrough(true);
+        let (color, text) = if on { (GREEN, "⚡ BOOST ON") } else { (Color32::GRAY, "BOOST OFF") };
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("toast"), builder, |ui, _| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(2.0, color)))
+                .show(ui, |ui| {
+                    ui.centered_and_justified(|ui| ui.label(RichText::new(text).size(22.0).strong().color(color)));
+                });
+        });
     }
 }
 
