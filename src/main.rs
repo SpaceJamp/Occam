@@ -681,6 +681,7 @@ struct App {
     confirm_stop: Option<String>, // heavy writer whose Stop was clicked once
     toast_hwnd: isize,            // hologram window, once found and set up (0 = not yet)
     quitting: Option<std::time::Instant>, // close was requested while boosted; restoring before exit
+    start_in_tray: bool,                  // started with --tray and the window isn't hidden yet
 }
 
 /// Title-bar and taskbar icon (eframe shows its own logo otherwise).
@@ -700,8 +701,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1000.0, 660.0])
             .with_min_inner_size([720.0, 480.0])
             .with_title("Occam")
-            .with_icon(window_icon())
-            .with_visible(!env::args().any(|a| a == "--tray")), // Start with Windows opens in the tray
+            .with_icon(window_icon()),
         ..Default::default()
     };
     let r = eframe::run_native("Occam", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
@@ -766,6 +766,7 @@ impl App {
             confirm_stop: None,
             toast_hwnd: 0,
             quitting: None,
+            start_in_tray: env::args().any(|a| a == "--tray"),
         }
     }
 
@@ -1126,6 +1127,13 @@ impl App {
     fn closing(&mut self, ctx: &egui::Context, st: &Status) {
         let has_tray = TRAY_HWND.load(Relaxed) != 0;
         let mut quit = self.sh.quit.swap(false, Relaxed);
+        // Start with Windows passes --tray. eframe always shows the window after its first frame, so a
+        // hidden start has to be a hide here; keep sending it until the window is actually hidden.
+        if self.start_in_tray && has_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.start_in_tray = ctx.input(|i| i.viewport().visible()) != Some(false) || ctx.cumulative_frame_nr() < 2;
+            ctx.request_repaint();
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.quitting.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
