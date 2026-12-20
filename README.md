@@ -8,7 +8,7 @@ It frees up your PC while you play and puts everything back when you stop.
 
 ## Features
 
-- **Game library**: finds your installed Steam games (with cover art). You can also add any `.exe` yourself. Click a game to boost and play it. Right-click a game to hide it.
+- **Game library**: finds your installed Steam games (with cover art). You can also add any `.exe` yourself. Click a game to boost and play it, with your normal rights rather than Occam's admin rights. Right-click a game to hide it.
 - **Boost**, each step can be switched on or off:
   - Switch to the *High performance* power plan, and put your old plan back afterwards.
   - Close background apps from your list. They get a normal close request, so they can save first.
@@ -19,11 +19,13 @@ It frees up your PC while you play and puts everything back when you stop.
   - Pause Windows telemetry and error reporting (the DiagTrack, dmwappushservice and WerSvc services), started again on restore.
   - Stop Windows services from your list (off by default). Only services that were running get stopped, and they are started again on restore.
 - **Hotkeys**: Ctrl+Alt+B boosts and Ctrl+Alt+R restores, even while a game has focus.
-- **Tray**: closing the window hides Occam to the tray, where auto-boost keeps running. Right-click the tray icon to boost, restore or quit. Start with Windows opens it in the tray.
-- **Boost popup**: a small hologram fades in at the top of the screen when a boost turns on or off.
+- **Tray**: closing the window hides Occam to the tray, where auto-boost keeps running. Right-click the tray icon to boost, restore or quit. You can make closing the window quit instead.
+- **Startup**: start with Windows, in the tray or in a window, after a delay, and boosted right away if you like.
+- **Recovers by itself**: if Occam crashes or the graphics driver resets, it restarts, undoes what was left and boosts again if needed.
+- **Boost popup**: a small card fades in at the bottom left of the screen when a boost turns on or off.
 - **Auto-boost**: boosts when a game from your library starts, even if you start it from Steam. Restores when the game closes.
 - **Diagnostics**: live CPU, memory and disk usage, plus health checks. Shows which programs use the most RAM and which write the most to disk, and lets you stop a program that writes heavily (you confirm first). Copy everything as a text report.
-- **Settings**: start with Windows, rescan the library, unhide games.
+- **Commands**: `Occam.exe --boost`, `--restore` and `--quit` control the copy that's already running.
 
 ## Requirements
 
@@ -52,7 +54,7 @@ Everything is stored as plain text files next to `Occam.exe`:
 
 | File | What it holds |
 |------|---------------|
-| `settings.txt` | Which boost options are on |
+| `settings.txt` | Your settings |
 | `kill_list.txt` | Apps to close when boosting, one exe name per line |
 | `games.txt` | Games you added yourself, one `.exe` path per line |
 | `hidden.txt` | Games you hid from the library |
@@ -60,6 +62,7 @@ Everything is stored as plain text files next to `Occam.exe`:
 | `services.txt` | Services to stop when boosting, one service name per line |
 | `stopped_services.txt` | Services Occam stopped, to start again on restore (deleted after restore) |
 | `sticky_keys.txt` | Your Sticky Keys setting before boosting (deleted after restore) |
+| `crash.txt` | What went wrong the last time Occam crashed |
 
 *Start with Windows* creates an `Occam` task in Task Scheduler that starts it as admin when you sign in, without a UAC prompt.
 
@@ -67,7 +70,8 @@ Everything is stored as plain text files next to `Occam.exe`:
 
 - Cleared RAM fills back up as your other apps keep running. That's normal: clearing gives a game room to load, it doesn't make the room permanent.
 - Stopping a program from Diagnostics force-closes it, so anything unsaved in it is lost. Windows core processes can't be stopped from the app. NVIDIA background services restart on their own.
-- Only Steam is detected automatically. For other launchers, add the game's `.exe` yourself.
+- Keep Occam in a folder only admins can change, such as `C:\Program Files\Occam`, especially with *Start with Windows* on. Anything that can replace `Occam.exe` gets admin rights.
+- Only Steam and Roblox are detected automatically. For other launchers, add the game's `.exe` yourself.
 - Early project, tested on one PC.
 
 ## License

@@ -83,6 +83,9 @@ extern "system" {
     fn TrackPopupMenu(menu: isize, flags: u32, x: i32, y: i32, reserved: i32, hwnd: isize, rect: *const u8) -> i32;
     fn DestroyMenu(menu: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
+    fn GetShellWindow() -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn GetCursorPos(pt: *mut [i32; 2]) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
 }
@@ -93,6 +96,8 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
+    fn CreateMutexW(security: *const u8, own: i32, name: *const u16) -> isize;
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
 }
 
 #[repr(C)]
@@ -137,8 +142,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// Adds (op 0, NIM_ADD) or removes (op 2, NIM_DELETE) Occam's tray icon.
-fn tray_icon(hwnd: isize, op: u32) {
+/// Adds (op 0, NIM_ADD) or removes (op 2, NIM_DELETE) Occam's tray icon. False if Windows refused.
+fn tray_icon(hwnd: isize, op: u32) -> bool {
     let mut d: NotifyIconData = unsafe { std::mem::zeroed() };
     d.size = std::mem::size_of::<NotifyIconData>() as u32;
     d.hwnd = hwnd;
@@ -150,7 +155,15 @@ fn tray_icon(hwnd: isize, op: u32) {
     for (t, c) in d.tip.iter_mut().zip("Occam".encode_utf16()) {
         *t = c;
     }
-    unsafe { Shell_NotifyIconW(op, &d) };
+    unsafe { Shell_NotifyIconW(op, &d) != 0 }
+}
+
+/// Adds the tray icon. TRAY_HWND is only set once it's really there: the window may hide only then.
+fn add_tray_icon(hwnd: isize, sh: &Shared) {
+    if tray_icon(hwnd, 0) {
+        TRAY_HWND.store(hwnd, Relaxed);
+        sh.ctx.request_repaint(); // a --tray start waits for the icon before hiding the window
+    }
 }
 
 extern "system" fn tray_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
@@ -158,12 +171,16 @@ extern "system" fn tray_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isi
         match lp as u32 & 0xFFFF {
             0x202 => sh.request(&sh.show), // WM_LBUTTONUP: open
             0x205 => tray_menu(hwnd, sh, tx), // WM_RBUTTONUP
+            // From another copy started with --boost, --restore or --quit (mouse messages are all above these).
+            1 => drop(tx.send(Cmd::Boost)),
+            2 => drop(tx.send(Cmd::Restore)),
+            3 => sh.request(&sh.quit),
             _ => {}
         }
         return 0;
     }
-    if msg != 0 && msg == TASKBAR_CREATED.load(Relaxed) {
-        tray_icon(hwnd, 0); // Explorer restarted: add the icon again, or a hidden Occam would be unreachable
+    if let Some((sh, _)) = TRAY.get().filter(|_| msg != 0 && msg == TASKBAR_CREATED.load(Relaxed)) {
+        add_tray_icon(hwnd, sh); // Explorer (re)started: add the icon again, or a hidden Occam would be unreachable
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -231,8 +248,7 @@ fn tray_and_hotkeys(sh: Arc<Shared>, tx: mpsc::Sender<Cmd>) {
         ChangeWindowMessageFilterEx(hwnd, created, 1, std::ptr::null_mut());
         ChangeWindowMessageFilterEx(hwnd, WM_TRAY, 1, std::ptr::null_mut());
         if hwnd != 0 {
-            tray_icon(hwnd, 0);
-            TRAY_HWND.store(hwnd, Relaxed);
+            add_tray_icon(hwnd, &sh);
         }
     }
     const MODS: u32 = 0x1 | 0x2 | 0x4000; // MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
@@ -275,6 +291,8 @@ extern "system" {
     fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut [u32; 2]) -> i32;
     fn AdjustTokenPrivileges(token: isize, disable_all: i32, new: *const TokenPrivilege, len: u32, prev: *mut u8, ret: *mut u32) -> i32;
     fn GetTokenInformation(token: isize, class: u32, info: *mut u32, len: u32, ret: *mut u32) -> i32;
+    fn DuplicateTokenEx(token: isize, access: u32, attrs: *const u8, level: u32, kind: u32, new: *mut isize) -> i32;
+    fn CreateProcessWithTokenW(token: isize, logon: u32, app: *const u16, cmd: *mut u16, flags: u32, env: *const u8, cwd: *const u16, si: *const [u64; 13], pi: *mut [isize; 3]) -> i32;
 }
 #[link(name = "ntdll")]
 extern "system" {
@@ -370,7 +388,7 @@ enum Launch {
 #[derive(Clone)]
 struct Game {
     name: String,
-    dir: String, // lowercase install folder ending in '\'; a process inside it means the game is running
+    dir: String, // lowercase install folder ending in '\' (or one exe's path); a process under it means the game is running
     cover: Option<String>,
     launch: Launch,
 }
@@ -386,12 +404,20 @@ struct Settings {
     sticky: bool,
     services: bool,
     telemetry: bool,
+    start_window: bool, // started with Windows: open the window instead of staying in the tray
+    start_boost: bool,  // started with Windows: boost right away
+    start_delay: u64,   // started with Windows: seconds to wait first
+    quit_on_close: bool,
 }
 
 impl Settings {
     fn load() -> Self {
-        let s = fs::read_to_string(dir().join("settings.txt")).unwrap_or_default();
-        let on = |k: &str| !s.contains(&format!("{k}=0"));
+        Self::parse(&fs::read_to_string(dir().join("settings.txt")).unwrap_or_default())
+    }
+    fn parse(s: &str) -> Self {
+        let get = |k: &str| s.lines().filter_map(|l| l.split_once('=')).find(|(key, _)| key.trim() == k).map(|(_, v)| v.trim());
+        let on = |k: &str| get(k) != Some("0"); // on unless turned off
+        let opted_in = |k: &str| get(k) == Some("1");
         Settings {
             power: on("power"),
             close_apps: on("close_apps"),
@@ -400,18 +426,25 @@ impl Settings {
             auto: on("auto"),
             priority: on("priority"),
             sticky: on("sticky"),
-            services: s.contains("services=1"), // opt-in: stopping services is the riskiest toggle
+            services: opted_in("services"), // opt-in: stopping services is the riskiest toggle
             telemetry: on("telemetry"),
+            start_window: opted_in("start_window"),
+            start_boost: opted_in("start_boost"),
+            start_delay: get("start_delay").and_then(|v| v.parse().ok()).unwrap_or(0).min(600),
+            quit_on_close: opted_in("quit_on_close"),
         }
     }
-    fn save(&self) {
+    fn text(&self) -> String {
         let b = |v: bool| v as u8;
-        let text = format!(
-            "power={}\nclose_apps={}\nclear_ram={}\nawake={}\nauto={}\npriority={}\nsticky={}\nservices={}\ntelemetry={}\n",
+        format!(
+            "power={}\nclose_apps={}\nclear_ram={}\nawake={}\nauto={}\npriority={}\nsticky={}\nservices={}\ntelemetry={}\nstart_window={}\nstart_boost={}\nstart_delay={}\nquit_on_close={}\n",
             b(self.power), b(self.close_apps), b(self.clear_ram), b(self.awake), b(self.auto),
-            b(self.priority), b(self.sticky), b(self.services), b(self.telemetry)
-        );
-        fs::write(dir().join("settings.txt"), text).ok();
+            b(self.priority), b(self.sticky), b(self.services), b(self.telemetry),
+            b(self.start_window), b(self.start_boost), self.start_delay, b(self.quit_on_close)
+        )
+    }
+    fn save(&self) -> std::io::Result<()> {
+        fs::write(dir().join("settings.txt"), self.text())
     }
 }
 
@@ -446,9 +479,11 @@ struct Shared {
     status: Mutex<Status>,
     settings: Mutex<Settings>,
     games: Mutex<Vec<Game>>,
+    raised: Mutex<Vec<(u32, u32)>>, // (pid, priority before) of game processes set to High
     toast: Mutex<Option<(bool, std::time::Instant)>>, // (boost on?, when) for the on-screen popup
     show: std::sync::atomic::AtomicBool, // tray asked to open the window
     quit: std::sync::atomic::AtomicBool, // tray asked to quit
+    worker_done: std::sync::atomic::AtomicBool, // worker finished any boost in progress and restored
     ctx: egui::Context,
 }
 
@@ -463,6 +498,11 @@ impl Shared {
         let mut l = self.log.lock().unwrap();
         l.push_str(s.as_ref());
         l.push('\n');
+        if l.len() > 20_000 {
+            // Occam can run for weeks: keep only the newer half, from a line start.
+            let cut = l.bytes().skip(10_000).position(|b| b == b'\n').map_or(0, |i| 10_000 + i + 1);
+            l.drain(..cut);
+        }
         self.ctx.request_repaint();
     }
 }
@@ -476,34 +516,62 @@ enum Cmd {
 
 // ---------- worker: does all boosting, watches for games ----------
 
+/// Long enough for launchers and updates; a game that starts later still gets auto-boosted.
+const GAME_START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Install folders of the library games that are running.
+fn running_dirs(games: &[Game], paths: &[String]) -> Vec<String> {
+    games.iter().filter(|g| paths.iter().any(|p| p.starts_with(&g.dir))).map(|g| g.dir.clone()).collect()
+}
+
+/// True if a boost's saved state is still on disk, i.e. something hasn't been put back.
+fn unrestored() -> bool {
+    ["previous_scheme.txt", "stopped_services.txt", "sticky_keys.txt"].iter().any(|f| dir().join(f).exists())
+}
+
 fn worker(sh: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
-    let mut watching: Option<(String, bool)> = None; // (game dir, seen running yet)
-    let mut skip: Option<String> = None; // game the user un-boosted by hand: don't auto-boost it again
+    let mut watching: Option<(String, bool, std::time::Instant)> = None; // (game dir, seen running yet, since)
+    let mut skip: Vec<String> = vec![]; // games running when the user restored by hand: don't auto-boost them again
     let mut last_purge = std::time::Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Cmd::Boost) => {
-                boost(&sh, None);
-                watching = None;
+                // Already boosted if this was pressed while an auto-boost was starting: keep watching that game.
+                if !sh.status.lock().unwrap().boosted {
+                    boost(&sh, None);
+                    watching = None;
+                }
             }
             Ok(Cmd::Restore) => {
-                restore(&sh);
-                skip = watching.take().map(|w| w.0);
+                if sh.status.lock().unwrap().boosted {
+                    restore(&sh);
+                    watching = None;
+                    skip = running_dirs(&sh.games.lock().unwrap(), &process_paths());
+                } else if unrestored() {
+                    restore(&sh); // left over from a crash
+                }
             }
             Ok(Cmd::Quit) => {
                 if sh.status.lock().unwrap().boosted {
                     restore(&sh);
                 }
+                sh.worker_done.store(true, Relaxed);
                 break;
             }
             Ok(Cmd::Play(g)) => {
-                if !sh.status.lock().unwrap().boosted {
+                let boosted_here = !sh.status.lock().unwrap().boosted;
+                if boosted_here {
                     boost(&sh, Some(&g.name));
                 }
                 sh.say(format!("Launching {} ...", g.name));
                 match launch(&g) {
-                    Ok(()) => watching = Some((g.dir, false)),
-                    Err(e) => sh.say(format!("Could not launch: {e}")),
+                    Ok(()) => watching = Some((g.dir, false, std::time::Instant::now())),
+                    Err(e) => {
+                        sh.say(format!("Could not launch: {e}"));
+                        if boosted_here {
+                            restore(&sh);
+                        }
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -519,30 +587,33 @@ fn worker(sh: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
                 }
                 let paths = process_paths();
                 let running = |d: &str| paths.iter().any(|p| p.starts_with(d));
-                if skip.as_deref().is_some_and(|d| !running(d)) {
-                    skip = None;
+                skip.retain(|d| running(d));
+                // Whatever started the boost, and every tick, so games and helper processes started later get raised too.
+                if sh.status.lock().unwrap().boosted && sh.settings.lock().unwrap().priority {
+                    let dirs = running_dirs(&sh.games.lock().unwrap(), &paths);
+                    let n: usize = dirs.iter().map(|d| raise_priority(d, &mut sh.raised.lock().unwrap())).sum();
+                    if n > 0 {
+                        sh.say(format!("Game priority: High ({n} process{})", if n == 1 { "" } else { "es" }));
+                    }
                 }
-                if let Some((d, seen)) = &mut watching {
+                if let Some((d, seen, since)) = &mut watching {
                     if running(d) {
                         *seen = true;
-                        // Every tick, so helper processes the game spawns later get raised too.
-                        if sh.settings.lock().unwrap().priority {
-                            let n = raise_priority(d);
-                            if n > 0 {
-                                sh.say(format!("Game priority: High ({n} process{})", if n == 1 { "" } else { "es" }));
-                            }
-                        }
                     } else if *seen {
                         sh.say("Game closed.");
+                        restore(&sh);
+                        watching = None;
+                    } else if since.elapsed() > GAME_START_TIMEOUT {
+                        sh.say("The game didn't start.");
                         restore(&sh);
                         watching = None;
                     }
                 } else if sh.settings.lock().unwrap().auto && !sh.status.lock().unwrap().boosted {
                     let games = sh.games.lock().unwrap().clone();
-                    if let Some(g) = games.iter().find(|g| running(&g.dir) && skip.as_deref() != Some(&g.dir)) {
+                    if let Some(g) = games.iter().find(|g| running(&g.dir) && !skip.contains(&g.dir)) {
                         sh.say(format!("Detected {}", g.name));
                         boost(&sh, Some(&g.name));
-                        watching = Some((g.dir.clone(), true));
+                        watching = Some((g.dir.clone(), true, std::time::Instant::now()));
                     }
                 }
             }
@@ -561,7 +632,8 @@ fn boost(sh: &Shared, game: Option<&str>) {
             }
         }
         run("powercfg", &["/setactive", HIGH_PERF]);
-        sh.say("Power plan: High performance");
+        let ok = parse_scheme(&run("powercfg", &["/getactivescheme"])) == Some(HIGH_PERF);
+        sh.say(if ok { "Power plan: High performance" } else { "This PC has no High performance power plan; left it as it was" });
     }
     if s.close_apps {
         // No /F: apps get a normal close request so they can save their work.
@@ -602,21 +674,49 @@ fn boost(sh: &Shared, game: Option<&str>) {
         list += TELEMETRY_SERVICES;
     }
     if !list.is_empty() {
-        let mut stopped = fs::read_to_string(dir().join("stopped_services.txt")).unwrap_or_default();
+        let file = dir().join("stopped_services.txt");
+        let mut stopped = fs::read_to_string(&file).unwrap_or_default();
         // A name in both lists is only stopped once: the second time it's no longer running.
         for name in parse_list(&list) {
-            if run("sc", &["query", name]).contains("RUNNING") && !run("sc", &["stop", name]).contains("FAILED") {
-                stopped.push_str(name);
-                stopped.push('\n');
+            if !run("sc", &["query", name]).contains("RUNNING") {
+                continue;
+            }
+            // Saved before stopping, so the service comes back even if Occam dies right here.
+            let before = stopped.len();
+            stopped += &format!("{name}\n");
+            if fs::write(&file, &stopped).is_err() {
+                sh.say("Can't save the list of stopped services, so leaving them running");
+                break;
+            }
+            if run("sc", &["stop", name]).contains("FAILED") {
+                stopped.truncate(before);
+                if stopped.is_empty() { fs::remove_file(&file).ok() } else { fs::write(&file, &stopped).ok() };
+            } else {
                 sh.say(format!("Stopped service {name}"));
             }
         }
-        // Saved to disk so the services still come back after a crash (on the next Restore).
-        fs::write(dir().join("stopped_services.txt"), stopped).ok();
     }
+    MANUAL_BOOST.store(game.is_none(), Relaxed);
     *sh.status.lock().unwrap() = Status { boosted: true, game: game.map(Into::into) };
     *sh.toast.lock().unwrap() = Some((true, std::time::Instant::now()));
     sh.say("Boost ON");
+}
+
+/// Starts a service, first waiting up to 10 s if it's still shutting down (Windows refuses until then).
+/// Err(true) means it's worth trying again later, Err(false) that it's disabled or uninstalled.
+fn start_service(name: &str) -> Result<(), bool> {
+    for _ in 0..20 {
+        let state = run("sc", &["query", name]);
+        if !state.contains("STOP_PENDING") {
+            if state.contains("RUNNING") || state.contains("START_PENDING") {
+                return Ok(());
+            }
+            let out = run("sc", &["start", name]);
+            return if out.contains("FAILED") { Err(!out.contains(" 1058") && !out.contains(" 1060")) } else { Ok(()) };
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(true)
 }
 
 fn restore(sh: &Shared) {
@@ -627,6 +727,17 @@ fn restore(sh: &Shared) {
         sh.say("Power plan restored");
     }
     unsafe { SetThreadExecutionState(0x8000_0000) }; // back to normal sleep
+    for (pid, before) in sh.raised.lock().unwrap().drain(..) {
+        unsafe {
+            let h = OpenProcess(0x1200, 0, pid); // QUERY_LIMITED_INFORMATION | SET_INFORMATION
+            if h != 0 {
+                if GetPriorityClass(h) == HIGH_PRIORITY {
+                    SetPriorityClass(h, before);
+                }
+                CloseHandle(h);
+            }
+        }
+    }
     let file = dir().join("sticky_keys.txt");
     if let Some(flags) = fs::read_to_string(&file).ok().and_then(|f| f.trim().parse().ok()) {
         unsafe { SystemParametersInfoW(0x3B, 8, &mut [8, flags], 0) };
@@ -635,26 +746,71 @@ fn restore(sh: &Shared) {
     }
     let file = dir().join("stopped_services.txt");
     if let Ok(list) = fs::read_to_string(&file) {
+        let mut failed = String::new();
         for name in parse_list(&list) {
-            run("sc", &["start", name]);
-            sh.say(format!("Started service {name}"));
+            match start_service(name) {
+                Ok(()) => sh.say(format!("Started service {name}")),
+                Err(retry) => {
+                    sh.say(format!("Could not start service {name}{}", if retry { "; will try again on the next restore" } else { "" }));
+                    if retry {
+                        failed += &format!("{name}\n");
+                    }
+                }
+            }
         }
-        fs::remove_file(file).ok();
+        if failed.is_empty() { fs::remove_file(file).ok() } else { fs::write(file, failed).ok() };
     }
-    // Popup before status: closing the app waits for "not boosted and no popup", so the popup must already be up.
+    // Popup before status: anything that sees "not boosted" can count on the popup already being up.
     *sh.toast.lock().unwrap() = Some((false, std::time::Instant::now()));
+    MANUAL_BOOST.store(false, Relaxed);
     *sh.status.lock().unwrap() = Status::default();
     sh.say("Boost OFF");
 }
 
 fn launch(g: &Game) -> std::io::Result<()> {
     match &g.launch {
-        Launch::Steam(id) => Command::new("cmd")
-            .args(["/C", "start", "", &format!("steam://rungameid/{id}")])
-            .creation_flags(NO_WINDOW)
-            .spawn()
-            .map(drop),
-        Launch::Exe(p) => Command::new(p).current_dir(Path::new(p).parent().unwrap_or(Path::new("."))).spawn().map(drop),
+        Launch::Steam(id) => {
+            let url = format!("steam://rungameid/{id}");
+            if spawn_as_user(&format!("cmd /C start \"\" {url}"), &dir()) {
+                return Ok(());
+            }
+            Command::new("cmd").args(["/C", "start", "", &url]).creation_flags(NO_WINDOW).spawn().map(drop)
+        }
+        Launch::Exe(p) => {
+            let cwd = Path::new(p).parent().unwrap_or(Path::new("."));
+            if spawn_as_user(&format!("\"{p}\""), cwd) {
+                return Ok(());
+            }
+            Command::new(p).current_dir(cwd).spawn().map(drop)
+        }
+    }
+}
+
+/// Starts a command with the desktop's normal rights, so games don't inherit Occam's admin rights.
+/// False if it couldn't (not admin, the game itself needs admin, Secondary Logon service off): start it normally then.
+fn spawn_as_user(cmd: &str, cwd: &Path) -> bool {
+    if !is_elevated() {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetShellWindow(), &mut pid); // Explorer, which runs as the normal user
+        let shell = if pid == 0 { 0 } else { OpenProcess(0x1000, 0, pid) };
+        let (mut token, mut primary) = (0, 0);
+        let ok = shell != 0
+            && OpenProcessToken(shell, 0x2, &mut token) != 0 // TOKEN_DUPLICATE
+            && DuplicateTokenEx(token, 0x18b, std::ptr::null(), 2, 1, &mut primary) != 0;
+        let (mut cmd, cwd) = (wide(cmd), wide(&cwd.display().to_string()));
+        let mut si = [0u64; 13]; // STARTUPINFOW, all defaults
+        si[0] = 104; // its size
+        let mut pi = [0isize; 3]; // PROCESS_INFORMATION: process, thread, ids
+        let started = ok && CreateProcessWithTokenW(primary, 0, std::ptr::null(), cmd.as_mut_ptr(), NO_WINDOW, std::ptr::null(), cwd.as_ptr(), &si, &mut pi) != 0;
+        for h in [shell, token, primary, pi[0], pi[1]] {
+            if h != 0 {
+                CloseHandle(h);
+            }
+        }
+        started
     }
 }
 
@@ -678,8 +834,9 @@ struct App {
     services: String,
     covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     startup: bool,
+    startup_job: Option<thread::JoinHandle<bool>>, // checking or changing the start-up task; returns whether it's on
     confirm_stop: Option<String>, // heavy writer whose Stop was clicked once
-    toast_hwnd: isize,            // hologram window, once found and set up (0 = not yet)
+    toast_hwnd: isize,            // popup window, once found and set up (0 = not yet)
     quitting: Option<std::time::Instant>, // close was requested while boosted; restoring before exit
     start_in_tray: bool,                  // started with --tray and the window isn't hidden yet
 }
@@ -690,11 +847,85 @@ fn window_icon() -> egui::IconData {
     egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
 }
 
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Boosted by hand, so a restart after a crash should boost again (auto-boost comes back by itself).
+static MANUAL_BOOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Saves what went wrong next to the exe (there's no console to show it). If it ended the UI, starts a new copy,
+/// which undoes the old one's boost and boosts again if needed.
+fn crashed(why: &str, ui_gone: bool) {
+    let ran = STARTED.get().map_or(Duration::ZERO, |s| s.elapsed());
+    if QUITTING.load(Relaxed) && ui_gone {
+        // Let the worker finish restoring, then go as asked.
+        for _ in 0..200 {
+            if TRAY.get().is_none_or(|(sh, _)| sh.worker_done.load(Relaxed)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        tray_icon(TRAY_HWND.load(Relaxed), 2); // NIM_DELETE
+        std::process::exit(0);
+    }
+    fs::write(dir().join("crash.txt"), format!("{why}\nran for {} s\n", ran.as_secs())).ok();
+    // Not after a crash soon after starting: that would just repeat.
+    if ui_gone && ran > Duration::from_secs(if cfg!(debug_assertions) { 3 } else { 60 }) {
+        tray_icon(TRAY_HWND.load(Relaxed), 2); // NIM_DELETE
+        let arg = if MANUAL_BOOST.load(Relaxed) { "--restarted-boosted" } else { "--restarted" };
+        Command::new(env::current_exe().unwrap()).arg(arg).spawn().ok();
+        std::process::exit(101); // at once: the new copy waits for this one to be gone
+    }
+}
+
+/// False if Occam is already running; that copy is asked to open its window instead.
+/// A second copy would take the first one's boost for a crash and undo it.
+/// `--boost`, `--restore` and `--quit` only pass that on to the running copy, if there is one.
+fn only_instance() -> bool {
+    unsafe {
+        // Held until this process exits. Null means another copy owns it and we may not even open it.
+        let h = CreateMutexW(std::ptr::null(), 1, wide("Local\\OccamGameBooster").as_ptr());
+        let first = h != 0 && std::io::Error::last_os_error().raw_os_error() != Some(183); // ERROR_ALREADY_EXISTS
+        let (msg, opening) = match env::args().nth(1).as_deref() {
+            Some("--boost") => (1, false),
+            Some("--restore") => (2, false),
+            Some("--quit") => (3, false),
+            Some("--tray" | "--restarted" | "--restarted-boosted") => (0, true),
+            _ => (0x202, true), // same as clicking its tray icon
+        };
+        if first {
+            return opening;
+        }
+        let hwnd = FindWindowW(wide("OccamTray").as_ptr(), std::ptr::null());
+        if hwnd != 0 && msg != 0 {
+            AllowSetForegroundWindow(u32::MAX);
+            PostMessageW(hwnd, WM_TRAY, 0, msg);
+        }
+        if !opening {
+            return false;
+        }
+        // Reopened right after Quit: the old copy is still restoring, so take over once it exits.
+        h != 0 && matches!(WaitForSingleObject(h, 5000), 0 | 0x80) // WAIT_OBJECT_0 | WAIT_ABANDONED
+    }
+}
+
 fn main() -> eframe::Result {
+    let with_windows = env::args().any(|a| a == "--tray");
+    if with_windows {
+        // Before claiming the single instance, so Occam can still be opened by hand meanwhile.
+        thread::sleep(Duration::from_secs(Settings::load().start_delay));
+    }
+    if !only_instance() {
+        return Ok(());
+    }
+    STARTED.set(std::time::Instant::now()).ok();
+    std::panic::set_hook(Box::new(|info| crashed(&info.to_string(), thread::current().name() == Some("main"))));
     use eframe::egui_wgpu::{wgpu, WgpuConfiguration, WgpuSetupCreateNew};
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     // Vulkan unless WGPU_BACKEND says otherwise (wgpu alone would pick DirectX 12 on Windows).
     setup.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN);
+    // wgpu reserves big memory blocks for speed by default; this UI doesn't need them.
+    let default = setup.device_descriptor.clone();
+    setup.device_descriptor = Arc::new(move |a| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..(*default)(a) });
     let options = eframe::NativeOptions {
         wgpu_options: WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
         viewport: egui::ViewportBuilder::default()
@@ -718,6 +949,8 @@ impl App {
         v.widgets.hovered.corner_radius = 6.into();
         v.widgets.active.corner_radius = 6.into();
         cc.egui_ctx.set_visuals(v);
+        // A scrollbar that's always visible when there's more to see, not only on hover.
+        cc.egui_ctx.all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
 
         let admin = is_elevated();
         let sh = Arc::new(Shared {
@@ -727,17 +960,41 @@ impl App {
             status: Mutex::default(),
             settings: Mutex::new(Settings::load()),
             games: Mutex::new(load_games()),
+            raised: Mutex::default(),
             toast: Mutex::default(),
             show: Default::default(),
             quit: Default::default(),
+            worker_done: Default::default(),
             ctx: cc.egui_ctx.clone(),
         });
         sh.say(format!("Found {} games. {}", sh.games.lock().unwrap().len(), if admin { "Running as admin." } else { "Not admin: Clear RAM will be skipped." }));
         let (tx, rx) = mpsc::channel();
         // Occam isn't boosting yet, so any saved boost state means a crash left changes behind: undo them.
-        if ["previous_scheme.txt", "stopped_services.txt", "sticky_keys.txt"].iter().any(|f| dir().join(f).exists()) {
+        if unrestored() {
             sh.say("Last boost wasn't restored (Occam closed or crashed while boosted). Restoring now.");
             tx.send(Cmd::Restore).ok();
+        }
+        let arg = env::args().nth(1).unwrap_or_default();
+        let (with_windows, restarted) = (arg == "--tray", arg.starts_with("--restarted"));
+        let s = *sh.settings.lock().unwrap();
+        if restarted {
+            sh.say("Occam had to restart itself (see crash.txt in the data folder).");
+        }
+        if with_windows && s.start_boost || arg == "--restarted-boosted" {
+            tx.send(Cmd::Boost).ok();
+        }
+        if let Some(gpu) = &cc.wgpu_render_state {
+            // A driver update, reset or running out of memory takes the graphics device away, and egui can't get it
+            // back: it would crash at the next thing it draws, maybe hours later. Notice it now and start over.
+            gpu.device.set_device_lost_callback(|reason, msg| crashed(&format!("Graphics device lost ({reason:?}): {msg}"), true));
+            let device = gpu.device.clone();
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_secs(2));
+                if cfg!(debug_assertions) && fs::remove_file(dir().join("lose_gpu")).is_ok() {
+                    device.destroy(); // test builds: lose it on purpose, to test recovering
+                }
+                device.poll(eframe::egui_wgpu::wgpu::PollType::Poll).ok(); // makes it report a loss
+            });
         }
         let w = sh.clone();
         thread::spawn(move || worker(w, rx));
@@ -748,25 +1005,33 @@ impl App {
         App {
             sh,
             tx,
-            page: Page::Games,
+            page: match env::var("OCCAM_PAGE").as_deref() {
+                // Test builds only: open straight to a page, for screenshots.
+                Ok("boost") if cfg!(debug_assertions) => Page::Boost,
+                Ok("diagnostics") if cfg!(debug_assertions) => Page::Diagnostics,
+                Ok("settings") if cfg!(debug_assertions) => Page::Settings,
+                _ => Page::Games,
+            },
             admin,
             new_game: String::new(),
             kill_list: fs::read_to_string(dir().join("kill_list.txt"))
                 .unwrap_or_else(|_| "# One exe name per line, e.g.\n# OneDrive.exe\n# Spotify.exe\n".into()),
             services: fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into()),
             covers: Default::default(),
-            startup: {
-                let on = startup_enabled();
-                // Start-up tasks from older versions open the window: re-register them to start in the tray.
-                if on && !run("schtasks", &["/query", "/tn", "Occam", "/xml"]).contains("--tray") {
-                    thread::spawn(|| set_startup(true));
+            startup: false,
+            startup_job: Some(thread::spawn(|| {
+                let xml = run("schtasks", &["/query", "/tn", "Occam", "/xml"]);
+                let on = xml.contains("<Task ");
+                // Occam.exe was moved, or an older version made the task: point it here again.
+                if on && !cfg!(debug_assertions) && !(xml.contains("--tray") && xml.contains(&env::current_exe().unwrap().display().to_string())) {
+                    return set_startup(true);
                 }
                 on
-            },
+            })),
             confirm_stop: None,
             toast_hwnd: 0,
             quitting: None,
-            start_in_tray: env::args().any(|a| a == "--tray"),
+            start_in_tray: with_windows && !s.start_window || restarted,
         }
     }
 
@@ -775,7 +1040,7 @@ impl App {
         self.covers
             .entry(path.to_string())
             .or_insert_with(|| {
-                let img = image::open(path).ok()?.to_rgba8();
+                let img = image::open(path).ok()?.thumbnail(420, 630).to_rgba8(); // enough for a 140x210 tile at 300% scaling
                 let size = [img.width() as usize, img.height() as usize];
                 Some(ctx.load_texture(path, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), Default::default()))
             })
@@ -835,9 +1100,12 @@ impl App {
             ui.label("No games found. Install a Steam game or add an .exe above.");
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(18.0, 18.0);
-                for g in games {
+            ui.spacing_mut().item_spacing = vec2(18.0, 18.0);
+            // Explicit rows: egui's wrapping layout doesn't wrap these tiles and cut them off at the edge.
+            let per_row = (((ui.available_width() + 18.0) / (140.0 + 18.0)) as usize).max(1);
+            for row in games.chunks(per_row) {
+            ui.horizontal(|ui| {
+                for g in row {
                     ui.vertical(|ui| {
                         ui.set_width(140.0);
                         let size = vec2(140.0, 210.0);
@@ -875,6 +1143,7 @@ impl App {
                     });
                 }
             });
+            }
         });
     }
 
@@ -1009,6 +1278,25 @@ impl App {
         let mut s = *self.sh.settings.lock().unwrap();
         let before = s;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if ui.available_width() >= 640.0 {
+                ui.columns(2, |c| {
+                    self.boost_settings(&mut c[0], &mut s);
+                    self.app_settings(&mut c[1], &mut s);
+                });
+            } else {
+                self.boost_settings(ui, &mut s);
+                self.app_settings(ui, &mut s);
+            }
+        });
+        if s != before {
+            if let Err(e) = s.save() {
+                self.sh.say(format!("Could not save settings: {e}"));
+            }
+            *self.sh.settings.lock().unwrap() = s;
+        }
+    }
+
+    fn boost_settings(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
         card(ui, |ui| {
             ui.label(RichText::new("WHEN BOOSTING").small().strong().color(Color32::GRAY));
             ui.add_space(6.0);
@@ -1039,21 +1327,61 @@ impl App {
                 });
             }
         });
+    }
+
+    fn app_settings(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
         card(ui, |ui| {
             ui.label(RichText::new("AUTOMATION").small().strong().color(Color32::GRAY));
-            ui.checkbox(&mut s.auto, "Auto-boost when a library game starts, restore when it closes");
-            if ui.checkbox(&mut self.startup, "Start Occam with Windows").changed() {
-                let want = self.startup;
-                set_startup(want);
-                self.startup = startup_enabled(); // show what actually happened
-                if self.startup != want {
-                    self.sh.say("Could not change Start with Windows");
-                }
+            ui.checkbox(&mut s.auto, "Auto-boost while a library game runs");
+        });
+        card(ui, |ui| {
+            ui.label(RichText::new("STARTUP").small().strong().color(Color32::GRAY));
+            if self.startup_job.as_ref().is_some_and(|j| j.is_finished()) {
+                // Show what actually happened, not what was asked for.
+                self.startup = self.startup_job.take().is_some_and(|j| j.join().unwrap_or(false));
             }
+            let idle = self.startup_job.is_none();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(idle, egui::Checkbox::new(&mut self.startup, "Start Occam with Windows")).changed() {
+                    let (want, sh) = (self.startup, self.sh.clone());
+                    self.startup_job = Some(thread::spawn(move || {
+                        let on = set_startup(want);
+                        sh.say(if on == want { format!("Start with Windows: {}", if on { "on" } else { "off" }) } else { "Could not change Start with Windows".into() });
+                        on
+                    }));
+                }
+                if !idle {
+                    ui.spinner(); // also keeps the page repainting until the job is done
+                }
+            });
+            ui.add_enabled_ui(self.startup, |ui| {
+                ui.indent("startup", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Start in");
+                        ui.radio_value(&mut s.start_window, false, "the tray");
+                        ui.radio_value(&mut s.start_window, true, "a window");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Wait");
+                        egui::ComboBox::from_id_salt("delay").selected_text(format!("{} seconds", s.start_delay)).show_ui(ui, |ui| {
+                            for secs in [0, 15, 30, 60, 120] {
+                                ui.selectable_value(&mut s.start_delay, secs, format!("{secs} seconds"));
+                            }
+                        });
+                    }).response.on_hover_text("Lets Windows finish loading before Occam starts");
+                    ui.checkbox(&mut s.start_boost, "Boost right away")
+                        .on_hover_text("Stays boosted until you restore, whether or not a game is running");
+                });
+            });
+        });
+        card(ui, |ui| {
+            ui.label(RichText::new("CLOSE BUTTON").small().strong().color(Color32::GRAY));
+            ui.radio_value(&mut s.quit_on_close, false, "Keep running in the tray");
+            ui.radio_value(&mut s.quit_on_close, true, "Quit Occam");
         });
         card(ui, |ui| {
             ui.label(RichText::new("GAME LIBRARY").small().strong().color(Color32::GRAY));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Rescan games").clicked() {
                     *self.sh.games.lock().unwrap() = load_games();
                     self.sh.say(format!("Rescanned: {} games", self.sh.games.lock().unwrap().len()));
@@ -1074,16 +1402,11 @@ impl App {
                 }
             });
         });
-        });
-        if s != before {
-            s.save();
-            *self.sh.settings.lock().unwrap() = s;
-        }
     }
 }
 
 impl eframe::App for App {
-    // Clear to see-through so the hologram window shows the screen behind it (the main window is all panels anyway).
+    // Clear to see-through so the popup window shows the screen behind it (the main window is all panels anyway).
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -1091,18 +1414,26 @@ impl eframe::App for App {
     // Close handling lives here, not in `ui`: eframe also runs `logic` (and only `logic`) while the window is
     // minimized or hidden, and decides on a close request in that pass.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let st = self.sh.status.lock().unwrap().clone();
-        self.closing(ctx, &st);
+        self.closing(ctx);
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
+        // Start with Windows passes --tray. eframe shows the window once its first frame is painted, then runs
+        // this command, so hide exactly once: hiding again would undo opening it from the tray.
+        if self.start_in_tray && TRAY_HWND.load(Relaxed) != 0 {
+            self.start_in_tray = false;
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         // G-SYNC/VRR makes the focused window flicker when its frame rate swings between idle and full speed,
         // so redraw every frame (vsync-locked) while focused; unfocused, egui only redraws on changes.
         if root.ctx().input(|i| i.viewport().focused).unwrap_or(false) {
             root.ctx().request_repaint();
         }
         let st = self.sh.status.lock().unwrap().clone();
-        self.sh.diag_visible.store(self.page == Page::Diagnostics, Relaxed);
+        // diag_loop clears this each round, so scanning stops when the page stops being drawn (hidden, minimized).
+        if self.page == Page::Diagnostics {
+            self.sh.diag_visible.store(true, Relaxed);
+        }
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(190.0)
@@ -1122,24 +1453,17 @@ impl eframe::App for App {
 
 impl App {
     /// X (or taskbar Close, Task Manager's End task) hides Occam to the tray; boosting carries on.
-    /// Quit (tray menu, or X when there's no tray icon) restores if boosted, lets the "BOOST OFF" hologram
+    /// Quit (tray menu, or X if set to quit or there's no tray icon) restores if boosted, lets the "Boost off" popup
     /// play out, then really closes.
-    fn closing(&mut self, ctx: &egui::Context, st: &Status) {
+    fn closing(&mut self, ctx: &egui::Context) {
         let has_tray = TRAY_HWND.load(Relaxed) != 0;
         let mut quit = self.sh.quit.swap(false, Relaxed);
-        // Start with Windows passes --tray. eframe always shows the window after its first frame, so a
-        // hidden start has to be a hide here; keep sending it until the window is actually hidden.
-        if self.start_in_tray && has_tray {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.start_in_tray = ctx.input(|i| i.viewport().visible()) != Some(false) || ctx.cumulative_frame_nr() < 2;
-            ctx.request_repaint();
-        }
         if ctx.input(|i| i.viewport().close_requested()) && self.quitting.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            quit |= !has_tray;
+            quit |= !has_tray || self.sh.settings.lock().unwrap().quit_on_close;
         }
-        if self.sh.show.swap(false, Relaxed) {
+        if self.sh.show.swap(false, Relaxed) && self.quitting.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1148,6 +1472,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.tx.send(Cmd::Quit).ok();
             self.quitting = Some(std::time::Instant::now());
+            QUITTING.store(true, Relaxed);
         }
         // eframe skips `ui` for a hidden window, and `ui` is what draws the popup: ask for it each frame.
         if self.sh.toast.lock().unwrap().is_some() {
@@ -1155,7 +1480,7 @@ impl App {
         }
         if let Some(at) = self.quitting {
             ctx.request_repaint();
-            let done = !st.boosted && self.sh.toast.lock().unwrap().is_none();
+            let done = self.sh.worker_done.load(Relaxed) && self.sh.toast.lock().unwrap().is_none();
             // 20 s cap in case restoring hangs (e.g. a service that won't start).
             if done || at.elapsed() > Duration::from_secs(20) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1163,9 +1488,9 @@ impl App {
         }
     }
 
-    /// "BOOST ON/OFF" hologram at the top of the screen for ~2 seconds, over the game: fades in, flickers, fades out.
+    /// "Boost on/off" card in the bottom left of the screen for ~3 seconds, over the game: fades in, fades out.
     fn toast(&mut self, ctx: &egui::Context) {
-        const SHOW: f32 = 2.8;
+        const SHOW: f32 = 3.4;
         let Some((on, at)) = *self.sh.toast.lock().unwrap() else { return };
         let t = at.elapsed().as_secs_f32();
         if t >= SHOW {
@@ -1187,61 +1512,86 @@ impl App {
             }
         }
         ctx.request_repaint(); // animate every frame while it's up
-        let alpha = hologram_alpha(t, SHOW);
+        let alpha = popup_alpha(t, SHOW);
         if self.toast_hwnd != 0 {
             // Windows fades the whole window, and pure black (the cleared background) is see-through.
             // The Vulkan surface itself can't show what's behind it, so its own alpha isn't enough.
             unsafe { SetLayeredWindowAttributes(self.toast_hwnd, 0, (alpha * 255.0) as u8, 0x1 | 0x2) }; // LWA_COLORKEY | LWA_ALPHA
         }
-        let size = vec2(300.0, 80.0);
-        let screen_w = ctx.input(|i| i.viewport().monitor_size).map_or(1920.0, |s| s.x);
+        let size = vec2(320.0, 88.0);
+        let mut area = [0i32; 4]; // left, top, right, bottom of the main monitor without the taskbar
+        unsafe { SystemParametersInfoW(0x30, 0, area.as_mut_ptr().cast(), 0) }; // SPI_GETWORKAREA
+        let [left, _, _, bottom] = area.map(|v| v as f32 / ctx.pixels_per_point());
         let builder = egui::ViewportBuilder::default()
             .with_title(TOAST_TITLE)
             .with_visible(self.toast_hwnd != 0)
             .with_inner_size(size)
-            .with_position([(screen_w - size.x) / 2.0, 24.0])
+            .with_position([left + 20.0, bottom - size.y - 80.0])
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
             .with_taskbar(false)
             .with_active(false) // never take focus: that would minimize a fullscreen game
             .with_mouse_passthrough(true);
-        let (accent, text) = if on { (GREEN, "⚡ BOOST ON") } else { (Color32::from_rgb(0x9a, 0xa4, 0xb0), "BOOST OFF") };
+        let game = self.sh.status.lock().unwrap().game.clone();
+        let (accent, title, detail) = if on {
+            (GREEN, "Boost on", game.unwrap_or_else(|| "Your PC is ready to play".into()))
+        } else {
+            (Color32::from_rgb(0x9a, 0xa4, 0xb0), "Boost off", "Everything is back to normal".into())
+        };
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("toast"), builder, |ui, _| {
-            let r = ui.max_rect().shrink(2.0);
+            // From the popup's own window too: eframe slows repaints asked for by a hidden main window to 10 a second.
+            ui.ctx().request_repaint();
+            // Everything drawn stays inside the card, and nothing is pure black: that's the see-through key.
+            let r = ui.max_rect().shrink(1.0);
             let p = ui.painter();
-            p.rect_filled(r, 10.0, Color32::from_rgb(6, 24, 14)); // must not be pure black: that's the see-through key
-            p.rect_stroke(r, 10.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-            p.rect_stroke(r.shrink(3.0), 8.0, Stroke::new(1.0, accent.gamma_multiply(0.25)), egui::StrokeKind::Inside); // inner glow
-            let sweep = r.top() + (t * 0.9).fract() * r.height(); // bright band scanning down
-            p.rect_filled(egui::Rect::from_x_y_ranges(r.x_range(), sweep..=(sweep + 8.0).min(r.bottom())), 0.0, accent.gamma_multiply(0.15));
-            let font = FontId::proportional(26.0);
-            for (d, a) in [(2.5, 0.12), (1.2, 0.3)] {
-                for off in [vec2(d, 0.0), vec2(-d, 0.0), vec2(0.0, d), vec2(0.0, -d)] {
-                    p.text(r.center() + off, Align2::CENTER_CENTER, text, font.clone(), accent.gamma_multiply(a));
-                }
+            let back = Color32::from_rgb(16, 18, 22);
+            p.rect_filled(r, 16.0, back);
+            p.rect_stroke(r, 16.0, Stroke::new(1.0, back.lerp_to_gamma(accent, 0.45)), egui::StrokeKind::Inside);
+            let ease = |from: f32, secs: f32| 1.0 - (1.0 - ((t - from) / secs).clamp(0.0, 1.0)).powi(3);
+
+            // Badge: the razor blade in a ring that draws itself, on a soft glow.
+            let c = egui::pos2(r.left() + 46.0, r.center().y);
+            for i in 0..12 {
+                p.circle_filled(c, 40.0 - i as f32 * 1.5, accent.gamma_multiply(0.012));
             }
-            p.text(r.center(), Align2::CENTER_CENTER, text, font, Color32::WHITE.lerp_to_gamma(accent, 0.55));
-            let mut y = r.top() + 1.0;
-            while y < r.bottom() {
-                p.hline(r.x_range(), y, Stroke::new(1.0, Color32::from_black_alpha(60))); // scanlines
-                y += 3.0;
+            p.circle_stroke(c, 27.0, Stroke::new(2.5, back.lerp_to_gamma(accent, 0.2)));
+            let turn = ease(0.15, 1.0) * std::f32::consts::TAU;
+            let arc = (0..=64).map(|i| c + 27.0 * egui::Vec2::angled(turn * i as f32 / 64.0 - std::f32::consts::FRAC_PI_2)).collect();
+            p.add(egui::Shape::line(arc, Stroke::new(2.5, accent)));
+            let rot = egui::emath::Rot2::from_angle(-28f32.to_radians());
+            let bar = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
+                let corners = [vec2(x - w, y - h), vec2(x + w, y - h), vec2(x + w, y + h), vec2(x - w, y + h)];
+                p.add(egui::Shape::convex_polygon(corners.map(|v| c + rot * v).to_vec(), color, Stroke::NONE));
+            };
+            bar(0.0, 0.0, 17.0, 8.0, accent);
+            for side in [-1.0, 1.0] {
+                bar(0.0, side * 7.3, 15.5, 0.7, accent.lerp_to_gamma(Color32::WHITE, 0.6)); // sharpened edge
+                bar(side * 16.5, 0.0, 1.5, 2.2, back); // notch
+                p.circle_filled(c + rot * vec2(side * 9.0, 0.0), 2.1, back);
             }
+            bar(0.0, 0.0, 9.0, 1.0, back); // slot
+            p.circle_filled(c, 2.7, back);
+
+            // Text slides into place.
+            let x = r.left() + 92.0 - 12.0 * (1.0 - ease(0.1, 0.6));
+            p.text(egui::pos2(x, c.y - 12.0), Align2::LEFT_CENTER, title, FontId::proportional(22.0), Color32::WHITE);
+            let mut line = egui::text::LayoutJob::simple_singleline(detail.clone(), FontId::proportional(14.0), Color32::from_rgb(0xa8, 0xb0, 0xba));
+            line.wrap = egui::text::TextWrapping::truncate_at_width(r.right() - 16.0 - (r.left() + 92.0)); // long game names end in ...
+            let line = p.layout_job(line);
+            p.galley(egui::pos2(x, c.y + 13.0 - line.size().y / 2.0), line, Color32::WHITE);
         });
     }
 }
 
-/// Opacity of the hologram at `t` seconds of `show`: eased 0.4 s fade in, eased 0.7 s fade out ending
-/// 0.25 s before `show` (so the last frames on screen are fully transparent before the window closes),
-/// and a light flicker while it's up.
-fn hologram_alpha(t: f32, show: f32) -> f32 {
+/// Opacity of the popup at `t` seconds of `show`: eased 0.4 s fade in, eased 0.7 s fade out ending
+/// 0.25 s before `show`, so the last frames on screen are fully transparent before the window closes.
+fn popup_alpha(t: f32, show: f32) -> f32 {
     let smooth = |x: f32| {
         let x = x.clamp(0.0, 1.0);
         x * x * (3.0 - 2.0 * x)
     };
-    let fade = smooth(t / 0.4) * smooth((show - 0.25 - t) / 0.7);
-    let flicker = 0.92 + 0.08 * (t * 47.0).sin() * (t * 13.0).sin();
-    fade * flicker
+    smooth(t / 0.4) * smooth((show - 0.25 - t) / 0.7)
 }
 
 impl Drop for App {
@@ -1276,7 +1626,7 @@ fn diag_loop(sh: Arc<Shared>) {
     let mut last = std::time::Instant::now();
     loop {
         thread::sleep(Duration::from_secs(2));
-        if !sh.diag_visible.load(Relaxed) {
+        if !sh.diag_visible.swap(false, Relaxed) {
             prev = cpu_times();
             prev_writes.clear(); // stale counters would turn minutes of writes into one huge "rate"
             continue;
@@ -1443,14 +1793,11 @@ fn card(ui: &mut egui::Ui,add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(12.0);
 }
 
-fn startup_enabled() -> bool {
-    run("schtasks", &["/query", "/tn", "Occam"]).contains("Occam")
-}
-
 /// Windows silently skips admin-only apps in the Run key at logon, so start-up uses a scheduled task
 /// with highest privileges (which also skips the UAC prompt). No time limit or battery rules: the
 /// Task Scheduler defaults would kill Occam after 3 days and not start it on battery.
-fn set_startup(on: bool) {
+/// Returns whether start-up is on afterwards. Takes a second or two, so don't call it from the UI.
+fn set_startup(on: bool) -> bool {
     // Older versions used the Run key; remove that entry either way.
     run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Occam", "/f"]);
     if on {
@@ -1466,18 +1813,26 @@ fn set_startup(on: bool) {
     } else {
         run("schtasks", &["/delete", "/tn", "Occam", "/f"]);
     }
+    run("schtasks", &["/query", "/tn", "Occam", "/xml"]).contains("<Task ")
 }
 
 // ---------- game discovery ----------
+
+/// What to watch for an added .exe: its folder, or only the exe itself when it sits directly in a drive's
+/// root, since the "folder" would then match every program on the drive. None if it isn't a file path.
+fn exe_dir(exe: &str) -> Option<String> {
+    let parent = Path::new(exe).parent()?;
+    Some(if parent.parent().is_some() { folder(&parent.display().to_string()) } else { exe.replace('/', "\\").to_lowercase() })
+}
 
 fn load_games() -> Vec<Game> {
     let mut games = steam_games();
     games.extend(roblox_game());
     for exe in parse_list(&fs::read_to_string(dir().join("games.txt")).unwrap_or_default()) {
-        let p = Path::new(exe);
+        let Some(dir) = exe_dir(exe) else { continue };
         games.push(Game {
-            name: p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.into()),
-            dir: folder(&p.parent().unwrap_or(p).display().to_string()),
+            name: Path::new(exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.into()),
+            dir,
             cover: None,
             launch: Launch::Exe(exe.into()),
         });
@@ -1577,21 +1932,29 @@ fn process_paths() -> Vec<String> {
         .collect()
 }
 
-/// Set every process running from `game_dir` to High priority; returns how many were changed.
-fn raise_priority(game_dir: &str) -> usize {
-    pids()
-        .into_iter()
-        .filter(|&pid| unsafe {
+/// Set every process running from `game_dir` to High priority, once each (if the game changes it back, that's
+/// its choice); returns how many were changed and adds them to `raised`, so restore can undo it.
+fn raise_priority(game_dir: &str, raised: &mut Vec<(u32, u32)>) -> usize {
+    let before = raised.len();
+    for pid in pids() {
+        if raised.iter().any(|r| r.0 == pid) {
+            continue;
+        }
+        unsafe {
             let h = OpenProcess(0x1200, 0, pid); // QUERY_LIMITED_INFORMATION | SET_INFORMATION
             if h == 0 {
-                return false; // anti-cheat protected games refuse this; nothing to do
+                continue; // anti-cheat protected games refuse this; nothing to do
             }
-            let ours = image_path(h).is_some_and(|p| p.to_lowercase().starts_with(game_dir));
-            let changed = ours && GetPriorityClass(h) != HIGH_PRIORITY && SetPriorityClass(h, HIGH_PRIORITY) != 0;
+            if image_path(h).is_some_and(|p| p.to_lowercase().starts_with(game_dir)) {
+                let old = GetPriorityClass(h);
+                if old != 0 && old != HIGH_PRIORITY && SetPriorityClass(h, HIGH_PRIORITY) != 0 {
+                    raised.push((pid, old));
+                }
+            }
             CloseHandle(h);
-            changed
-        })
-        .count()
+        }
+    }
+    raised.len() - before
 }
 
 fn image_path(h: isize) -> Option<String> {
@@ -1675,12 +2038,24 @@ mod tests {
         assert_eq!(std::mem::size_of::<Msg>(), 48); // Win32 MSG on 64-bit
         assert_eq!(std::mem::size_of::<NotifyIconData>(), 976); // NOTIFYICONDATAW on 64-bit
         assert_eq!(std::mem::size_of::<WndClass>(), 72); // WNDCLASSW on 64-bit
-        assert_eq!(hologram_alpha(0.0, 2.8), 0.0); // starts invisible
-        assert!(hologram_alpha(0.2, 2.8) < hologram_alpha(0.35, 2.8)); // still fading in
-        assert!(hologram_alpha(1.2, 2.8) > 0.8); // fully up mid-way (minus flicker)
-        assert!(hologram_alpha(2.2, 2.8) < hologram_alpha(1.9, 2.8)); // fading out
-        assert_eq!(hologram_alpha(2.6, 2.8), 0.0); // fully gone before the window closes
-        assert_eq!(raise_priority(r"z:\no such game\"), 0);
+        assert_eq!(popup_alpha(0.0, 2.8), 0.0); // starts invisible
+        assert!(popup_alpha(0.2, 2.8) < popup_alpha(0.35, 2.8)); // still fading in
+        assert!(popup_alpha(1.2, 2.8) > 0.8); // fully up mid-way
+        assert!(popup_alpha(2.2, 2.8) < popup_alpha(1.9, 2.8)); // fading out
+        assert_eq!(popup_alpha(2.6, 2.8), 0.0); // fully gone before the window closes
+        assert_eq!(raise_priority(r"z:\no such game\", &mut vec![]), 0);
+        let s = Settings { start_delay: 30, quit_on_close: true, power: false, ..Settings::parse("") };
+        assert!(Settings::parse(&s.text()) == s); // every setting survives saving and loading
+        assert!(Settings::parse("").telemetry && !Settings::parse("").services); // defaults
+        assert!(!Settings::parse("services=1").start_boost && Settings::parse("start_delay=99999").start_delay == 600);
+        assert_eq!(exe_dir(r"C:\Games\Foo\foo.exe").as_deref(), Some(r"c:\games\foo\"));
+        assert_eq!(exe_dir("C:/Game.exe").as_deref(), Some(r"c:\game.exe")); // not "c:\", which is every program
+        assert_eq!(exe_dir(r"C:\"), None);
+        assert_eq!(exe_dir("C:"), None);
+        assert_eq!(start_service("occam_no_such_service"), Err(false)); // not installed: don't retry forever
+        let game = |dir: &str| Game { name: dir.into(), dir: dir.into(), cover: None, launch: Launch::Exe(dir.into()) };
+        let games = [game(r"c:\a\"), game(r"c:\b\")];
+        assert_eq!(running_dirs(&games, &[r"c:\b\bin\b.exe".into(), r"c:\c.exe".into()]), vec![r"c:\b\"]);
         if !is_elevated() {
             assert!(clear_ram(&[PURGE_STANDBY]).is_err()); // without admin it must say so, not pretend
         }
