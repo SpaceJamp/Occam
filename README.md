@@ -58,6 +58,7 @@ Everything is stored as plain text files next to `Occam.exe`:
 | `kill_list.txt` | Apps to close when boosting, one exe name per line |
 | `games.txt` | Games you added yourself, one `.exe` path per line |
 | `hidden.txt` | Games you hid from the library |
+| `excluded.txt` | Programs that never count as a game, one exe or game name per line (Lossless Scaling by default) |
 | `previous_scheme.txt` | Your power plan before boosting (deleted after restore) |
 | `services.txt` | Services to stop when boosting, one service name per line |
 | `stopped_services.txt` | Services Occam stopped, to start again on restore (deleted after restore) |

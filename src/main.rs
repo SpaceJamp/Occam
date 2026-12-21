@@ -281,6 +281,7 @@ extern "system" {
     fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const i32, size: u32) -> i32;
 }
 const TOAST_TITLE: &str = "Occam boost";
+const DEFAULT_EXCLUDED: &str = "# Never treat these as games: one exe or game name per line.\n# Lossless Scaling (LSFG) runs next to a game, so it must not count as one.\nLosslessScaling.exe\n";
 const HIGH_PRIORITY: u32 = 0x80;
 const SKF_HOTKEYACTIVE: u32 = 0x4; // the "press Shift 5 times" Sticky Keys popup
 /// Only background work that waits well. Left out on purpose: security, network, sound, graphics, sign-in, Xbox
@@ -883,6 +884,7 @@ struct App {
     new_game: String,
     kill_list: String,
     services: String,
+    excluded: String,
     covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     startup: bool,
     startup_job: Option<thread::JoinHandle<bool>>, // checking or changing the start-up task; returns whether it's on
@@ -1068,6 +1070,7 @@ impl App {
             kill_list: fs::read_to_string(dir().join("kill_list.txt"))
                 .unwrap_or_else(|_| "# One exe name per line, e.g.\n# OneDrive.exe\n# Spotify.exe\n".into()),
             services: fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into()),
+            excluded: excluded_list(),
             covers: Default::default(),
             startup: false,
             startup_job: Some(thread::spawn(|| {
@@ -1384,6 +1387,15 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("AUTOMATION").small().strong().color(Color32::GRAY));
             ui.checkbox(&mut s.auto, "Auto-boost while a library game runs");
+            egui::CollapsingHeader::new("Never treat as a game (one per line)").show(ui, |ui| {
+                let r = ui.add(TextEdit::multiline(&mut self.excluded).code_editor().desired_rows(5).desired_width(f32::INFINITY));
+                if r.changed() {
+                    fs::write(dir().join("excluded.txt"), &self.excluded).ok();
+                }
+                if r.lost_focus() {
+                    *self.sh.games.lock().unwrap() = load_games();
+                }
+            }).header_response.on_hover_text("An exe or a game's name. These leave the library and never start a boost.");
         });
         card(ui, |ui| {
             ui.label(RichText::new("STARTUP").small().strong().color(Color32::GRAY));
@@ -1892,9 +1904,27 @@ fn shared_folder(dir: &str) -> bool {
     shared.iter().any(|s| folder(s).starts_with(dir))
 }
 
+fn excluded_list() -> String {
+    fs::read_to_string(dir().join("excluded.txt")).unwrap_or_else(|_| DEFAULT_EXCLUDED.into())
+}
+
+/// True if the list has the game's name, or an exe that sits in the game's folder (or is the added game itself).
+fn is_excluded(g: &Game, list: &[&str]) -> bool {
+    list.iter().any(|e| {
+        let e = e.to_lowercase();
+        g.name.to_lowercase() == e || e.ends_with(".exe") && (Path::new(&g.dir).join(&e).is_file() || g.dir.ends_with(&format!("\\{e}")))
+    })
+}
+
 fn load_games() -> Vec<Game> {
     let mut games = steam_games();
-    games.extend(roblox_game());
+    let roblox = roblox_game();
+    // With a launcher such as Corestrap, the original Roblox often stays installed next to it, and its shortcuts still open it.
+    let versions = PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_default()).join(r"Roblox\Versions");
+    if let Some(exe) = original_roblox(&versions).filter(|_| roblox.as_ref().is_some_and(|r| r.dir != folder(&versions.display().to_string()))) {
+        games.push(Game { name: "Roblox (original)".into(), dir: folder(&versions.display().to_string()), cover: None, launch: launch_exe(&exe) });
+    }
+    games.extend(roblox);
     games.extend(gog_games(HKLM, r"SOFTWARE\WOW6432Node\GOG.com\Games"));
     for exe in parse_list(&fs::read_to_string(dir().join("games.txt")).unwrap_or_default()) {
         let Some(dir) = exe_dir(exe) else { continue };
@@ -1906,7 +1936,8 @@ fn load_games() -> Vec<Game> {
         });
     }
     let hidden = fs::read_to_string(dir().join("hidden.txt")).unwrap_or_default();
-    games.retain(|g| !parse_list(&hidden).contains(&g.dir.as_str()));
+    let excluded = excluded_list();
+    games.retain(|g| !parse_list(&hidden).contains(&g.dir.as_str()) && !is_excluded(g, &parse_list(&excluded)));
     games.sort_by_key(|g| g.name.to_lowercase());
     games
 }
@@ -1918,6 +1949,12 @@ fn roblox_game() -> Option<Game> {
     let exe = parse_reg_exe(&run("reg", &["query", r"HKCR\roblox-player\shell\open\command", "/ve"]))?;
     let dir = roblox_dir(&exe).filter(|d| !shared_folder(d))?;
     Some(Game { name: "Roblox".into(), dir, cover: None, launch: launch_exe(&exe) })
+}
+
+/// The newest RobloxPlayerBeta.exe in Roblox's own Versions folder.
+fn original_roblox(versions: &Path) -> Option<String> {
+    let exes = fs::read_dir(versions).ok()?.flatten().map(|e| e.path().join("RobloxPlayerBeta.exe")).filter(|p| p.is_file());
+    exes.max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok()).map(|p| p.display().to_string())
 }
 
 /// Where Roblox itself runs from: Roblox's own exe is in `Versions\version-xyz`, while launchers such as Bloxstrap
@@ -2045,7 +2082,8 @@ fn pids() -> Vec<u32> {
     pids
 }
 
-/// Lowercase exe paths of every process we can open.
+/// Lowercase exe paths of every process we can open. Not those at Idle priority: that's a game waiting in the
+/// background, such as Roblox in the tray, and it would keep the PC boosted when nobody is playing.
 fn process_paths() -> Vec<String> {
     pids()
         .into_iter()
@@ -2054,7 +2092,7 @@ fn process_paths() -> Vec<String> {
             if h == 0 {
                 return None;
             }
-            let p = image_path(h);
+            let p = image_path(h).filter(|_| GetPriorityClass(h) != 0x40); // IDLE_PRIORITY_CLASS
             CloseHandle(h);
             p.map(|p| p.to_lowercase())
         })
@@ -2076,7 +2114,8 @@ fn raise_priority(game_dir: &str, raised: &mut Vec<(u32, u32)>) -> usize {
             }
             if image_path(h).is_some_and(|p| p.to_lowercase().starts_with(game_dir)) {
                 let old = GetPriorityClass(h);
-                if old != 0 && old != HIGH_PRIORITY && SetPriorityClass(h, HIGH_PRIORITY) != 0 {
+                // 0x40: Idle, so a background process (see process_paths); leave it there.
+                if ![0, 0x40, HIGH_PRIORITY].contains(&old) && SetPriorityClass(h, HIGH_PRIORITY) != 0 {
                     raised.push((pid, old));
                 }
             }
@@ -2197,6 +2236,16 @@ mod tests {
         assert_eq!(parse_reg_exe(reg).as_deref(), Some(r"C:\R\Versions\version-1\RobloxPlayerBeta.exe"));
         assert_eq!(parse_reg_exe("ERROR: not found"), None);
         assert_eq!(roblox_dir(r"C:\R\Versions\version-1\RobloxPlayerBeta.exe").as_deref(), Some(r"c:\r\versions\"));
+        // A process counts as running, until it puts itself in the background.
+        let mut ping = Command::new("ping").args(["-n", "20", "127.0.0.1"]).creation_flags(NO_WINDOW).spawn().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let pings = || process_paths().iter().filter(|p| p.ends_with(r"\ping.exe")).count();
+        let normal = pings();
+        unsafe { SetPriorityClass(std::os::windows::io::AsRawHandle::as_raw_handle(&ping) as isize, 0x40) };
+        let idle = pings();
+        ping.kill().unwrap();
+        ping.wait().unwrap();
+        assert_eq!(idle + 1, normal);
         assert_eq!(roblox_dir(r"C:\L\Corestrap\Corestrap.exe").as_deref(), Some(r"c:\l\corestrap\versions\")); // not all of c:\l
         assert!(should_purge(2 * GB, 3 * GB));
         assert!(!should_purge(6 * GB, 3 * GB)); // plenty free
@@ -2230,6 +2279,11 @@ mod tests {
         assert_eq!(start_service("occam_no_such_service"), Err(false)); // not installed: don't retry forever
         let game = |dir: &str| Game { name: dir.into(), dir: dir.into(), cover: None, launch: launch_exe(dir) };
         let games = [game(r"c:\a\"), game(r"c:\b\")];
+        let calc = Game { name: "Some Tool".into(), ..game(&folder(&env::var("windir").unwrap())) };
+        assert!(is_excluded(&calc, &["Explorer.EXE"]) && is_excluded(&calc, &["some tool"])); // by exe in its folder, by name
+        assert!(!is_excluded(&calc, &["LosslessScaling.exe", "Some", "Tool"])); // not by part of a name
+        assert!(is_excluded(&game(r"c:\game.exe"), &["Game.exe"]));
+        assert_eq!(parse_list(DEFAULT_EXCLUDED), ["LosslessScaling.exe"]);
         assert_eq!(running_dirs(&games, &[r"c:\b\bin\b.exe".into(), r"c:\c.exe".into()]), vec![r"c:\b\"]);
         if !is_elevated() {
             assert!(clear_ram(&[PURGE_STANDBY]).is_err()); // without admin it must say so, not pretend
