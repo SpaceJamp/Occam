@@ -321,6 +321,10 @@ RemoteRegistry
 const TELEMETRY_SERVICES: &str = "DiagTrack\ndmwappushservice\nWerSvc\n";
 #[link(name = "advapi32")]
 extern "system" {
+    fn RegGetValueW(root: isize, key: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: *mut u16, bytes: *mut u32) -> i32;
+    fn RegOpenKeyExW(root: isize, key: *const u16, opts: u32, access: u32, h: *mut isize) -> i32;
+    fn RegEnumKeyExW(h: isize, i: u32, name: *mut u16, len: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, time: *mut u64) -> i32;
+    fn RegCloseKey(h: isize) -> i32;
     fn OpenProcessToken(h: isize, access: u32, token: *mut isize) -> i32;
     fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut [u32; 2]) -> i32;
     fn AdjustTokenPrivileges(token: isize, disable_all: i32, new: *const TokenPrivilege, len: u32, prev: *mut u8, ret: *mut u32) -> i32;
@@ -416,7 +420,7 @@ fn clear_ram(cmds: &[u32]) -> Result<u64, String> {
 #[derive(Clone)]
 enum Launch {
     Steam(String),
-    Exe(String),
+    Exe { exe: String, args: String, cwd: String },
 }
 
 #[derive(Clone)]
@@ -818,14 +822,19 @@ fn launch(g: &Game) -> std::io::Result<()> {
             }
             Command::new("cmd").args(["/C", "start", "", &url]).creation_flags(NO_WINDOW).spawn().map(drop)
         }
-        Launch::Exe(p) => {
-            let cwd = Path::new(p).parent().unwrap_or(Path::new("."));
-            if spawn_as_user(&format!("\"{p}\""), cwd) {
+        Launch::Exe { exe, args, cwd } => {
+            if spawn_as_user(&format!("\"{exe}\" {args}"), Path::new(cwd)) {
                 return Ok(());
             }
-            Command::new(p).current_dir(cwd).spawn().map(drop)
+            Command::new(exe).raw_arg(args).current_dir(cwd).spawn().map(drop)
         }
     }
+}
+
+/// Plain start of an exe, from its own folder.
+fn launch_exe(exe: &str) -> Launch {
+    let cwd = Path::new(exe).parent().unwrap_or(Path::new(".")).display().to_string();
+    Launch::Exe { exe: exe.into(), args: String::new(), cwd }
 }
 
 /// Starts a command with the desktop's normal rights, so games don't inherit Occam's admin rights.
@@ -1131,7 +1140,7 @@ impl App {
                     *self.sh.games.lock().unwrap() = load_games();
                     self.new_game.clear();
                 }
-                ui.add(TextEdit::singleline(&mut self.new_game).hint_text(r"Add a non-Steam game: C:\Games\game.exe").desired_width(300.0));
+                ui.add(TextEdit::singleline(&mut self.new_game).hint_text(r"Add another game: C:\Games\game.exe").desired_width(300.0));
             });
         });
         ui.label(RichText::new("Click a game to boost and play. Boost is undone when it closes.").color(Color32::GRAY));
@@ -1139,7 +1148,7 @@ impl App {
 
         let games = self.sh.games.lock().unwrap().clone();
         if games.is_empty() {
-            ui.label("No games found. Install a Steam game or add an .exe above.");
+            ui.label("No games found. Install a Steam or GOG game, or add an .exe above.");
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(18.0, 18.0);
@@ -1872,6 +1881,9 @@ fn exe_dir(exe: &str) -> Option<String> {
 
 /// True for folders that many programs live in (AppData, Downloads, Program Files, ...) and anything above them.
 fn shared_folder(dir: &str) -> bool {
+    if dir.len() <= 3 {
+        return true; // a whole drive
+    }
     let var = |v: &str| env::var(v).unwrap_or_default();
     let (home, local) = (var("USERPROFILE"), var("LOCALAPPDATA"));
     let mut shared = ["APPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "PUBLIC", "TEMP"].map(var).to_vec();
@@ -1883,13 +1895,14 @@ fn shared_folder(dir: &str) -> bool {
 fn load_games() -> Vec<Game> {
     let mut games = steam_games();
     games.extend(roblox_game());
+    games.extend(gog_games(HKLM, r"SOFTWARE\WOW6432Node\GOG.com\Games"));
     for exe in parse_list(&fs::read_to_string(dir().join("games.txt")).unwrap_or_default()) {
         let Some(dir) = exe_dir(exe) else { continue };
         games.push(Game {
             name: Path::new(exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.into()),
             dir,
             cover: None,
-            launch: Launch::Exe(exe.into()),
+            launch: launch_exe(exe),
         });
     }
     let hidden = fs::read_to_string(dir().join("hidden.txt")).unwrap_or_default();
@@ -1904,7 +1917,7 @@ fn load_games() -> Vec<Game> {
 fn roblox_game() -> Option<Game> {
     let exe = parse_reg_exe(&run("reg", &["query", r"HKCR\roblox-player\shell\open\command", "/ve"]))?;
     let dir = roblox_dir(&exe).filter(|d| !shared_folder(d))?;
-    Some(Game { name: "Roblox".into(), dir, cover: None, launch: Launch::Exe(exe) })
+    Some(Game { name: "Roblox".into(), dir, cover: None, launch: launch_exe(&exe) })
 }
 
 /// Where Roblox itself runs from: Roblox's own exe is in `Versions\version-xyz`, while launchers such as Bloxstrap
@@ -1920,6 +1933,28 @@ fn roblox_dir(exe: &str) -> Option<String> {
 /// `reg query` output `(Default)    REG_SZ    "C:\path\app.exe" %1` -> `C:\path\app.exe`
 fn parse_reg_exe(out: &str) -> Option<String> {
     Some(out.split("REG_SZ").nth(1)?.split('"').nth(1)?.to_string())
+}
+
+/// GOG's installers (with or without Galaxy) register each game under its id.
+fn gog_games(root: isize, key: &str) -> Vec<Game> {
+    let game = |id: String| {
+        let get = |name: &str| reg_str(root, &format!(r"{key}\{id}"), name).filter(|v| !v.is_empty());
+        if get("dependsOn").is_some() {
+            return None; // DLC
+        }
+        let dir = folder(&get("path")?);
+        if shared_folder(&dir) {
+            return None;
+        }
+        let exe = get("launchCommand").or_else(|| get("exe"))?;
+        // Old games run in DOSBox or ScummVM, which need GOG's arguments and working folder.
+        let launch = match launch_exe(exe.trim_matches('"')) {
+            Launch::Exe { exe, cwd, .. } => Launch::Exe { exe, args: get("launchParam").unwrap_or_default(), cwd: get("workingDir").unwrap_or(cwd) },
+            other => other,
+        };
+        Some(Game { name: get("gameName")?, dir, cover: None, launch })
+    };
+    reg_subkeys(root, key).into_iter().filter_map(game).collect()
 }
 
 fn steam_games() -> Vec<Game> {
@@ -1968,6 +2003,35 @@ fn steam_cover(steam: &str, id: &str) -> Option<String> {
 }
 
 // ---------- helpers ----------
+
+const HKLM: isize = 0x8000_0002u32 as i32 as isize;
+
+/// A text value from the registry.
+fn reg_str(root: isize, key: &str, name: &str) -> Option<String> {
+    let mut buf = [0u16; 2048];
+    let mut bytes = std::mem::size_of_val(&buf) as u32;
+    let err = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), 0x2, std::ptr::null_mut(), buf.as_mut_ptr(), &mut bytes) }; // RRF_RT_REG_SZ
+    (err == 0).then(|| String::from_utf16_lossy(&buf[..bytes as usize / 2]).trim_end_matches('\0').to_string())
+}
+
+fn reg_subkeys(root: isize, key: &str) -> Vec<String> {
+    let (mut h, mut names) = (0, vec![]);
+    unsafe {
+        if RegOpenKeyExW(root, wide(key).as_ptr(), 0, 0x8, &mut h) != 0 {
+            return names; // KEY_ENUMERATE_SUB_KEYS; usually just means the launcher isn't installed
+        }
+        loop {
+            let (mut buf, mut len) = ([0u16; 256], 256);
+            let none = std::ptr::null_mut();
+            if RegEnumKeyExW(h, names.len() as u32, buf.as_mut_ptr(), &mut len, none, none.cast(), none, none.cast()) != 0 {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        RegCloseKey(h);
+    }
+    names
+}
 
 fn dir() -> PathBuf {
     env::current_exe().unwrap().parent().unwrap().to_path_buf()
@@ -2065,6 +2129,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gog() {
+        let key = format!(r"Software\OccamTest{}", std::process::id());
+        let full = format!(r"HKCU\{key}");
+        let set = |id: &str, vals: &[(&str, &str)]| {
+            for (n, v) in vals {
+                run("reg", &["add", &format!(r"{full}\{id}"), "/v", n, "/d", v, "/f"]);
+            }
+        };
+        set("1", &[("gameName", "Pokémon™ Quest"), ("path", r"D:\GOG Games\Quést"), ("exe", r"D:\GOG Games\Quést\q.exe"), ("dependsOn", "")]);
+        set("2", &[("gameName", "Old Game"), ("path", r"D:\GOG Games\Old"), ("launchCommand", r"D:\GOG Games\Old\DOSBOX\dosbox.exe"),
+            ("launchParam", r"-conf ..\old.conf -exit"), ("workingDir", r"D:\GOG Games\Old\DOSBOX")]);
+        set("3", &[("gameName", "Some DLC"), ("path", r"D:\GOG Games\Old"), ("exe", r"D:\x.exe"), ("dependsOn", "2")]);
+        set("4", &[("gameName", "Whole drive"), ("path", "D:"), ("exe", r"D:\x.exe")]);
+        set("5", &[("gameName", "No path")]);
+        let games = gog_games(0x8000_0001u32 as i32 as isize, &key); // HKEY_CURRENT_USER
+        run("reg", &["delete", &full, "/f"]);
+        let got: Vec<_> = games.iter().map(|g| match &g.launch {
+            Launch::Exe { exe, args, cwd } => [&g.name, &g.dir, exe, args, cwd].map(String::as_str),
+            _ => panic!("not an exe"),
+        }).collect();
+        assert_eq!(got[0], ["Pokémon™ Quest", r"d:\gog games\quést\", r"D:\GOG Games\Quést\q.exe", "", r"D:\GOG Games\Quést"]);
+        assert_eq!(got[1], ["Old Game", r"d:\gog games\old\", r"D:\GOG Games\Old\DOSBOX\dosbox.exe", r"-conf ..\old.conf -exit", r"D:\GOG Games\Old\DOSBOX"]);
+        assert!(gog_games(HKLM, r"SOFTWARE\OccamNoSuchKey").is_empty());
+        // Arguments and working folder really reach the program.
+        let tmp = env::temp_dir().join(format!("occam test {}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let start = Launch::Exe { exe: env::var("ComSpec").unwrap(), args: "/C echo ok> \"started here.txt\"".into(), cwd: tmp.display().to_string() };
+        launch(&Game { name: String::new(), dir: String::new(), cover: None, launch: start }).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        let started = tmp.join("started here.txt").exists();
+        fs::remove_dir_all(&tmp).unwrap();
+        assert!(started);
+        assert!(shared_folder(r"d:\"));
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
     fn parsers() {
         assert_eq!(
             parse_scheme("Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n"),
@@ -2127,7 +2228,7 @@ mod tests {
         assert!(exe_dir(&own).unwrap().ends_with(r"\corestrap\")); // its own folder is fine
         assert_eq!(exe_dir("C:"), None);
         assert_eq!(start_service("occam_no_such_service"), Err(false)); // not installed: don't retry forever
-        let game = |dir: &str| Game { name: dir.into(), dir: dir.into(), cover: None, launch: Launch::Exe(dir.into()) };
+        let game = |dir: &str| Game { name: dir.into(), dir: dir.into(), cover: None, launch: launch_exe(dir) };
         let games = [game(r"c:\a\"), game(r"c:\b\")];
         assert_eq!(running_dirs(&games, &[r"c:\b\bin\b.exe".into(), r"c:\c.exe".into()]), vec![r"c:\b\"]);
         if !is_elevated() {

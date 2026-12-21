@@ -8,7 +8,7 @@ It frees up your PC while you play and puts everything back when you stop.
 
 ## Features
 
-- **Game library**: finds your installed Steam games (with cover art). You can also add any `.exe` yourself. Click a game to boost and play it, with your normal rights rather than Occam's admin rights. Right-click a game to hide it.
+- **Game library**: finds your installed Steam games (with cover art), GOG games and Roblox. You can also add any `.exe` yourself. Click a game to boost and play it, with your normal rights rather than Occam's admin rights. Right-click a game to hide it.
 - **Boost**, each step can be switched on or off:
   - Switch to the *High performance* power plan, and put your old plan back afterwards.
   - Close background apps from your list. They get a normal close request, so they can save first.
@@ -71,7 +71,7 @@ Everything is stored as plain text files next to `Occam.exe`:
 - Cleared RAM fills back up as your other apps keep running. That's normal: clearing gives a game room to load, it doesn't make the room permanent.
 - Stopping a program from Diagnostics force-closes it, so anything unsaved in it is lost. Windows core processes can't be stopped from the app. NVIDIA background services restart on their own.
 - Keep Occam in a folder only admins can change, such as `C:\Program Files\Occam`, especially with *Start with Windows* on. Anything that can replace `Occam.exe` gets admin rights.
-- Only Steam and Roblox are detected automatically. For other launchers, add the game's `.exe` yourself.
+- Only Steam, GOG and Roblox are detected automatically. For other launchers, add the game's `.exe` yourself.
 - Early project, tested on one PC.
 
 ## License
