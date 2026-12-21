@@ -84,6 +84,7 @@ extern "system" {
     fn DestroyMenu(menu: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn AllowSetForegroundWindow(pid: u32) -> i32;
+    fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn GetShellWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn GetCursorPos(pt: *mut [i32; 2]) -> i32;
@@ -282,7 +283,40 @@ extern "system" {
 const TOAST_TITLE: &str = "Occam boost";
 const HIGH_PRIORITY: u32 = 0x80;
 const SKF_HOTKEYACTIVE: u32 = 0x4; // the "press Shift 5 times" Sticky Keys popup
-const DEFAULT_SERVICES: &str = "# Windows services to stop while boosted (service names, not display names).\n# Only ones that were running get stopped, and they are started again on restore.\nSysMain\nWSearch\nDiagTrack\nSpooler\nWerSvc\nTrkWks\nPcaSvc\nWMPNetworkSvc\nRemoteRegistry\nFax\n";
+/// Only background work that waits well. Left out on purpose: security, network, sound, graphics, sign-in, Xbox
+/// (games need it) and Windows Update (stopping it halfway through an install is risky).
+const DEFAULT_SERVICES: &str = "\
+# Windows services to stop while boosted (service names, not display names).
+# Only ones that were running get stopped, and they are started again on restore.
+# Preloading and search indexing
+SysMain
+WSearch
+# Background downloads (they carry on afterwards)
+BITS
+DoSvc
+# Diagnostics, compatibility checks and telemetry
+DiagTrack
+WerSvc
+PcaSvc
+InventorySvc
+DPS
+WdiServiceHost
+WdiSystemHost
+diagsvc
+whesvc
+# Windows AI features
+WSAIFabricSvc
+# Printing, scanning and fax: remove these if you need them while playing
+Spooler
+StiSvc
+Fax
+# Location, maps, shortcut tracking, media sharing, remote registry
+lfsvc
+MapsBroker
+TrkWks
+WMPNetworkSvc
+RemoteRegistry
+";
 /// Windows telemetry and error-reporting services, paused while boosted.
 const TELEMETRY_SERVICES: &str = "DiagTrack\ndmwappushservice\nWerSvc\n";
 #[link(name = "advapi32")]
@@ -533,6 +567,7 @@ fn worker(sh: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
     let mut watching: Option<(String, bool, std::time::Instant)> = None; // (game dir, seen running yet, since)
     let mut skip: Vec<String> = vec![]; // games running when the user restored by hand: don't auto-boost them again
     let mut last_purge = std::time::Instant::now();
+    let mut last_scan = std::time::Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Cmd::Boost) => {
@@ -584,6 +619,12 @@ fn worker(sh: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
                             sh.say(format!("Free memory low ({}): purged {} standby cache", gb(free), gb(standby)));
                         }
                     }
+                }
+                // Games installed or moved since Occam started must be noticed too. Not while playing, to stay out of the way.
+                if last_scan.elapsed() > Duration::from_secs(60) && !sh.status.lock().unwrap().boosted {
+                    let games = load_games();
+                    *sh.games.lock().unwrap() = games;
+                    last_scan = std::time::Instant::now();
                 }
                 let paths = process_paths();
                 let running = |d: &str| paths.iter().any(|p| p.starts_with(d));
@@ -768,6 +809,7 @@ fn restore(sh: &Shared) {
 }
 
 fn launch(g: &Game) -> std::io::Result<()> {
+    unsafe { AllowSetForegroundWindow(u32::MAX) }; // or Windows may keep the game's window behind Occam's
     match &g.launch {
         Launch::Steam(id) => {
             let url = format!("steam://rungameid/{id}");
@@ -1517,6 +1559,8 @@ impl App {
             // Windows fades the whole window, and pure black (the cleared background) is see-through.
             // The Vulkan surface itself can't show what's behind it, so its own alpha isn't enough.
             unsafe { SetLayeredWindowAttributes(self.toast_hwnd, 0, (alpha * 255.0) as u8, 0x1 | 0x2) }; // LWA_COLORKEY | LWA_ALPHA
+            // Every frame: a game opening right now may put itself above other always-on-top windows.
+            unsafe { SetWindowPos(self.toast_hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10) }; // HWND_TOPMOST; NOSIZE | NOMOVE | NOACTIVATE
         }
         let size = vec2(320.0, 88.0);
         let mut area = [0i32; 4]; // left, top, right, bottom of the main monitor without the taskbar
@@ -1818,11 +1862,22 @@ fn set_startup(on: bool) -> bool {
 
 // ---------- game discovery ----------
 
-/// What to watch for an added .exe: its folder, or only the exe itself when it sits directly in a drive's
-/// root, since the "folder" would then match every program on the drive. None if it isn't a file path.
+/// What to watch for an added .exe: its folder, or only the exe itself when it sits in a folder that other
+/// programs share, since those would then count as the game. None if it isn't a file path.
 fn exe_dir(exe: &str) -> Option<String> {
     let parent = Path::new(exe).parent()?;
-    Some(if parent.parent().is_some() { folder(&parent.display().to_string()) } else { exe.replace('/', "\\").to_lowercase() })
+    let dir = folder(&parent.display().to_string());
+    Some(if parent.parent().is_none() || shared_folder(&dir) { exe.replace('/', "\\").to_lowercase() } else { dir })
+}
+
+/// True for folders that many programs live in (AppData, Downloads, Program Files, ...) and anything above them.
+fn shared_folder(dir: &str) -> bool {
+    let var = |v: &str| env::var(v).unwrap_or_default();
+    let (home, local) = (var("USERPROFILE"), var("LOCALAPPDATA"));
+    let mut shared = ["APPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "PUBLIC", "TEMP"].map(var).to_vec();
+    shared.extend(["Desktop", "Downloads", "Documents"].map(|d| format!(r"{home}\{d}")));
+    shared.extend([format!(r"{local}\Programs"), format!(r"{}\System32", var("windir"))]);
+    shared.iter().any(|s| folder(s).starts_with(dir))
 }
 
 fn load_games() -> Vec<Game> {
@@ -1848,8 +1903,18 @@ fn load_games() -> Vec<Game> {
 /// shortcut: Roblox Studio also lives under Versions, so it auto-boosts too; split them if that bothers anyone.
 fn roblox_game() -> Option<Game> {
     let exe = parse_reg_exe(&run("reg", &["query", r"HKCR\roblox-player\shell\open\command", "/ve"]))?;
-    let versions = Path::new(&exe).parent()?.parent()?;
-    Some(Game { name: "Roblox".into(), dir: folder(&versions.display().to_string()), cover: None, launch: Launch::Exe(exe) })
+    let dir = roblox_dir(&exe).filter(|d| !shared_folder(d))?;
+    Some(Game { name: "Roblox".into(), dir, cover: None, launch: Launch::Exe(exe) })
+}
+
+/// Where Roblox itself runs from: Roblox's own exe is in `Versions\version-xyz`, while launchers such as Bloxstrap
+/// sit next to their `Versions` folder.
+fn roblox_dir(exe: &str) -> Option<String> {
+    let parent = folder(&Path::new(exe).parent()?.display().to_string());
+    Some(match parent.find(r"\versions\") {
+        Some(i) => parent[..i + r"\versions\".len()].into(),
+        None => parent + r"versions\",
+    })
 }
 
 /// `reg query` output `(Default)    REG_SZ    "C:\path\app.exe" %1` -> `C:\path\app.exe`
@@ -2030,10 +2095,12 @@ mod tests {
         let reg = "\r\nHKEY_CLASSES_ROOT\\roblox-player\\shell\\open\\command\r\n    (Default)    REG_SZ    \"C:\\R\\Versions\\version-1\\RobloxPlayerBeta.exe\" %1\r\n";
         assert_eq!(parse_reg_exe(reg).as_deref(), Some(r"C:\R\Versions\version-1\RobloxPlayerBeta.exe"));
         assert_eq!(parse_reg_exe("ERROR: not found"), None);
+        assert_eq!(roblox_dir(r"C:\R\Versions\version-1\RobloxPlayerBeta.exe").as_deref(), Some(r"c:\r\versions\"));
+        assert_eq!(roblox_dir(r"C:\L\Corestrap\Corestrap.exe").as_deref(), Some(r"c:\l\corestrap\versions\")); // not all of c:\l
         assert!(should_purge(2 * GB, 3 * GB));
         assert!(!should_purge(6 * GB, 3 * GB)); // plenty free
         assert!(!should_purge(2 * GB, GB / 2)); // nothing worth purging
-        assert_eq!(parse_list(DEFAULT_SERVICES).len(), 10);
+        assert_eq!(parse_list(DEFAULT_SERVICES).len(), 22);
         assert_eq!(parse_list(TELEMETRY_SERVICES), vec!["DiagTrack", "dmwappushservice", "WerSvc"]);
         assert_eq!(std::mem::size_of::<Msg>(), 48); // Win32 MSG on 64-bit
         assert_eq!(std::mem::size_of::<NotifyIconData>(), 976); // NOTIFYICONDATAW on 64-bit
@@ -2051,6 +2118,13 @@ mod tests {
         assert_eq!(exe_dir(r"C:\Games\Foo\foo.exe").as_deref(), Some(r"c:\games\foo\"));
         assert_eq!(exe_dir("C:/Game.exe").as_deref(), Some(r"c:\game.exe")); // not "c:\", which is every program
         assert_eq!(exe_dir(r"C:\"), None);
+        // A game or launcher in a shared folder must never make every program there count as the game.
+        for v in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramFiles", "windir"] {
+            let exe = format!(r"{}\Game.exe", env::var(v).unwrap());
+            assert_eq!(exe_dir(&exe), Some(exe.to_lowercase()));
+        }
+        let own = format!(r"{}\Corestrap\Corestrap.exe", env::var("LOCALAPPDATA").unwrap());
+        assert!(exe_dir(&own).unwrap().ends_with(r"\corestrap\")); // its own folder is fine
         assert_eq!(exe_dir("C:"), None);
         assert_eq!(start_service("occam_no_such_service"), Err(false)); // not installed: don't retry forever
         let game = |dir: &str| Game { name: dir.into(), dir: dir.into(), cover: None, launch: Launch::Exe(dir.into()) };
