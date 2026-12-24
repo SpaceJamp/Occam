@@ -25,6 +25,7 @@ It frees up your PC while you play and puts everything back when you stop.
 - **Boost popup**: a small card fades in at the bottom left of the screen when a boost turns on or off.
 - **Auto-boost**: boosts when a game from your library starts, even if you start it from Steam. Restores when the game closes.
 - **Diagnostics**: live CPU, memory and disk usage, plus health checks. Shows which programs use the most RAM and which write the most to disk, and lets you stop a program that writes heavily (you confirm first). Copy everything as a text report.
+- **Updates**: Occam looks for a new version on GitHub shortly after it starts and once a day, and shows what's new when there is one (never while boosted). You can also check in Settings. Nothing is installed until you say so. Occam only installs newer builds signed with the author's key, checked before anything is replaced. The build number is under the logo.
 - **Commands**: `Occam.exe --boost`, `--restore` and `--quit` control the copy that's already running.
 
 ## Requirements
@@ -47,6 +48,10 @@ cargo test
 # Clear RAM test, from an administrator terminal:
 cargo test -- --ignored --nocapture
 ```
+
+## Publish an update
+
+`.\release.ps1` builds, signs and publishes a release. The first run creates the signing key, protected by a password you choose. Keep a backup of `%USERPROFILE%\.occam\release-key.pem`: without it, copies people already have can't update anymore. Anyone who gets the key and its password can put anything on their PCs.
 
 ## Where it keeps its data
 

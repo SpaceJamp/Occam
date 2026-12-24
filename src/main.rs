@@ -1,5 +1,7 @@
 //! Occam: a small game booster for Windows: game library, boost toggles, auto-boost.
 #![windows_subsystem = "windows"] // no console window behind the GUI
+mod update;
+
 use eframe::egui::{self, vec2, Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, TextEdit};
 use std::{
     env, fs,
@@ -511,6 +513,13 @@ struct Diag {
     writers: Vec<(String, u64)>, // bytes per second
 }
 
+#[derive(Default)]
+struct Update {
+    busy: bool,
+    text: String,
+    found: Option<update::Release>, // shown in a window until the user answers
+}
+
 struct Shared {
     diag: Mutex<Diag>,
     diag_visible: std::sync::atomic::AtomicBool,
@@ -523,6 +532,7 @@ struct Shared {
     show: std::sync::atomic::AtomicBool, // tray asked to open the window
     quit: std::sync::atomic::AtomicBool, // tray asked to quit
     worker_done: std::sync::atomic::AtomicBool, // worker finished any boost in progress and restored
+    update: Mutex<Update>,
     ctx: egui::Context,
 }
 
@@ -530,6 +540,27 @@ impl Shared {
     /// Sets a flag for the UI thread and wakes it (it also runs while the window is hidden).
     fn request(&self, flag: &std::sync::atomic::AtomicBool) {
         flag.store(true, Relaxed);
+        self.ctx.request_repaint();
+    }
+
+    /// Runs a check or an install and shows how it went. Not from the UI thread: it downloads.
+    fn update_job(&self, job: impl FnOnce() -> Result<Option<update::Release>, String>, nothing: &str) {
+        {
+            let mut u = self.update.lock().unwrap();
+            if std::mem::replace(&mut u.busy, true) {
+                return;
+            }
+            u.text.clear();
+        }
+        self.ctx.request_repaint();
+        let result = job();
+        let mut u = self.update.lock().unwrap();
+        u.busy = false;
+        match result {
+            Ok(Some(r)) => u.found = Some(r),
+            Ok(None) => u.text = nothing.into(),
+            Err(e) => u.text = e,
+        }
         self.ctx.request_repaint();
     }
 
@@ -886,6 +917,7 @@ struct App {
     services: String,
     excluded: String,
     covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    logo: egui::TextureHandle,
     startup: bool,
     startup_job: Option<thread::JoinHandle<bool>>, // checking or changing the start-up task; returns whether it's on
     confirm_stop: Option<String>, // heavy writer whose Stop was clicked once
@@ -895,12 +927,18 @@ struct App {
 }
 
 /// Title-bar and taskbar icon (eframe shows its own logo otherwise).
+fn logo() -> image::DynamicImage {
+    image::load_from_memory(include_bytes!("../assets/icon-256.png")).expect("bundled icon is a valid PNG")
+}
+
 fn window_icon() -> egui::IconData {
-    let img = image::load_from_memory(include_bytes!("../assets/icon-256.png")).expect("bundled icon is a valid PNG").to_rgba8();
+    let img = logo().to_rgba8();
     egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
 }
 
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// An update replaced Occam.exe: start it once this copy has quit.
+static UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Boosted by hand, so a restart after a crash should boost again (auto-boost comes back by itself).
 static MANUAL_BOOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -988,8 +1026,13 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         ..Default::default()
     };
+    let exe = env::current_exe().unwrap();
+    fs::remove_file(exe.with_extension("old")).ok(); // left by an update
     let r = eframe::run_native("Occam", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
     tray_icon(TRAY_HWND.load(Relaxed), 2); // NIM_DELETE, so no dead icon lingers in the tray
+    if UPDATED.load(Relaxed) {
+        Command::new(exe).spawn().ok(); // the new version; it waits for this one to be gone
+    }
     r
 }
 
@@ -1018,6 +1061,7 @@ impl App {
             show: Default::default(),
             quit: Default::default(),
             worker_done: Default::default(),
+            update: Mutex::default(),
             ctx: cc.egui_ctx.clone(),
         });
         sh.say(format!("Found {} games. {}", sh.games.lock().unwrap().len(), if admin { "Running as admin." } else { "Not admin: Clear RAM will be skipped." }));
@@ -1051,6 +1095,13 @@ impl App {
         }
         let w = sh.clone();
         thread::spawn(move || worker(w, rx));
+        let u = sh.clone();
+        thread::spawn(move || update_loop(u));
+        if cfg!(debug_assertions) && env::var("OCCAM_PAGE").as_deref() == Ok("update") {
+            // Test builds only: show the update window, for screenshots.
+            let notes = "- Games you start from the tray now get boosted too\n- The boost popup no longer covers the chat in Roblox\n- Fixed a crash after the graphics driver updates".into();
+            sh.update.lock().unwrap().found = Some(update::Release { build: 99, notes, sha256: String::new() });
+        }
         let (h, htx) = (sh.clone(), tx.clone());
         thread::spawn(move || tray_and_hotkeys(h, htx));
         let d = sh.clone();
@@ -1072,6 +1123,10 @@ impl App {
             services: fs::read_to_string(dir().join("services.txt")).unwrap_or_else(|_| DEFAULT_SERVICES.into()),
             excluded: excluded_list(),
             covers: Default::default(),
+            logo: {
+                let img = logo().thumbnail(108, 108).to_rgba8(); // 36 points at 300% scaling
+                cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([108, 108], img.as_raw()), Default::default())
+            },
             startup: false,
             startup_job: Some(thread::spawn(|| {
                 let xml = run("schtasks", &["/query", "/tn", "Occam", "/xml"]);
@@ -1103,8 +1158,13 @@ impl App {
 
     fn sidebar(&mut self,ui: &mut egui::Ui, st: &Status) {
         ui.add_space(8.0);
-        ui.label(RichText::new("OCCAM").color(GREEN).strong().size(30.0));
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(36.0, 36.0)));
+            ui.label(RichText::new("OCCAM").color(GREEN).strong().size(30.0));
+        });
         ui.label(RichText::new("game booster").color(Color32::GRAY));
+        ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"), " build ", env!("OCCAM_BUILD"))).small().color(Color32::GRAY))
+            .on_hover_text(concat!("Commit ", env!("OCCAM_COMMIT")));
         ui.add_space(28.0);
         for (p, label) in [(Page::Games, "Games"), (Page::Boost, "Boost"), (Page::Diagnostics, "Diagnostics"), (Page::Settings, "Settings")] {
             let text = RichText::new(label).size(17.0).color(if self.page == p { GREEN } else { Color32::LIGHT_GRAY });
@@ -1443,6 +1503,22 @@ impl App {
             ui.radio_value(&mut s.quit_on_close, true, "Quit Occam");
         });
         card(ui, |ui| {
+            ui.label(RichText::new("UPDATES").small().strong().color(Color32::GRAY));
+            let u = self.sh.update.lock().unwrap();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!u.busy, egui::Button::new("Check for updates")).clicked() {
+                    let sh = self.sh.clone();
+                    thread::spawn(move || sh.update_job(update::check, "You have the newest version"));
+                }
+                if u.busy {
+                    ui.spinner();
+                }
+            });
+            if !u.text.is_empty() {
+                ui.label(&u.text);
+            }
+        });
+        card(ui, |ui| {
             ui.label(RichText::new("GAME LIBRARY").small().strong().color(Color32::GRAY));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Rescan games").clicked() {
@@ -1510,11 +1586,78 @@ impl eframe::App for App {
                 Page::Diagnostics => self.diagnostics_page(ui),
                 Page::Settings => self.settings_page(ui),
             });
+        self.update_window(root.ctx(), st.boosted);
         self.toast(root.ctx());
     }
 }
 
+/// Looks for an update soon after starting and then daily, and opens the window when there's a new one.
+fn update_loop(sh: Arc<Shared>) {
+    let mut offered = 0;
+    thread::sleep(Duration::from_secs(30)); // the network may not be up yet right after signing in
+    while update::set_up() {
+        // Quietly: being offline is no reason to bother anyone.
+        if let Some(r) = update::check().ok().flatten().filter(|r| r.build > offered) {
+            offered = r.build;
+            while sh.status.lock().unwrap().boosted {
+                thread::sleep(Duration::from_secs(5)); // never in front of a game
+            }
+            sh.update.lock().unwrap().found = Some(r);
+            sh.request(&sh.show);
+        }
+        thread::sleep(Duration::from_secs(24 * 60 * 60));
+    }
+}
+
 impl App {
+    /// The window that says what's new in an update and offers to install it.
+    fn update_window(&self, ctx: &egui::Context, boosted: bool) {
+        let mut u = self.sh.update.lock().unwrap();
+        let Some(r) = u.found.clone() else { return };
+        let frame = egui::Frame::new().fill(TILE).corner_radius(12).inner_margin(20);
+        egui::Modal::new(egui::Id::unique("update")).frame(frame).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(36.0, 36.0)));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("A new version of Occam is ready").color(Color32::WHITE).size(20.0));
+                    ui.label(RichText::new(format!("Build {} (you have build {})", r.build, env!("OCCAM_BUILD"))).color(Color32::GRAY));
+                });
+            });
+            ui.add_space(12.0);
+            ui.label(RichText::new("WHAT'S NEW").small().strong().color(Color32::GRAY));
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| ui.label(&r.notes));
+            ui.add_space(12.0);
+            if !u.text.is_empty() {
+                ui.colored_label(ORANGE, &u.text);
+            }
+            ui.horizontal(|ui| {
+                let go = egui::Button::new(RichText::new("Update and restart").color(Color32::BLACK)).fill(GREEN);
+                // Not while boosted: restarting would end the boost.
+                if ui.add_enabled(!u.busy && !boosted, go).on_disabled_hover_text("Restore first: updating restarts Occam").clicked() {
+                    let sh = self.sh.clone();
+                    let r = r.clone();
+                    thread::spawn(move || {
+                        let install = || {
+                            update::install(&r, &env::current_exe().unwrap())?;
+                            UPDATED.store(true, Relaxed);
+                            sh.request(&sh.quit);
+                            Ok(None)
+                        };
+                        sh.update_job(install, "Restarting ...");
+                    });
+                }
+                if ui.add_enabled(!u.busy, egui::Button::new("Later")).clicked() {
+                    u.found = None;
+                    u.text.clear();
+                }
+                if u.busy {
+                    ui.spinner();
+                }
+            });
+        });
+    }
+
     /// X (or taskbar Close, Task Manager's End task) hides Occam to the tray; boosting carries on.
     /// Quit (tray menu, or X if set to quit or there's no tray icon) restores if boosted, lets the "Boost off" popup
     /// play out, then really closes.
