@@ -2094,9 +2094,15 @@ fn process_paths() -> Vec<String> {
             }
             let p = image_path(h).filter(|_| GetPriorityClass(h) != 0x40); // IDLE_PRIORITY_CLASS
             CloseHandle(h);
-            p.map(|p| p.to_lowercase())
+            p.map(|p| p.to_lowercase()).filter(|p| !is_crash_handler(p))
         })
         .collect()
+}
+
+/// Crash handlers sit in the game's folder and can outlive it (Roblox's stays while Roblox waits in the tray).
+fn is_crash_handler(path: &str) -> bool {
+    let exe = path.rsplit('\\').next().unwrap_or(path).to_lowercase();
+    ["crashhandler", "crashpad", "crashreport"].iter().any(|c| exe.contains(c))
 }
 
 /// Set every process running from `game_dir` to High priority, once each (if the game changes it back, that's
@@ -2112,7 +2118,7 @@ fn raise_priority(game_dir: &str, raised: &mut Vec<(u32, u32)>) -> usize {
             if h == 0 {
                 continue; // anti-cheat protected games refuse this; nothing to do
             }
-            if image_path(h).is_some_and(|p| p.to_lowercase().starts_with(game_dir)) {
+            if image_path(h).is_some_and(|p| p.to_lowercase().starts_with(game_dir) && !is_crash_handler(&p)) {
                 let old = GetPriorityClass(h);
                 // 0x40: Idle, so a background process (see process_paths); leave it there.
                 if ![0, 0x40, HIGH_PRIORITY].contains(&old) && SetPriorityClass(h, HIGH_PRIORITY) != 0 {
@@ -2236,6 +2242,10 @@ mod tests {
         assert_eq!(parse_reg_exe(reg).as_deref(), Some(r"C:\R\Versions\version-1\RobloxPlayerBeta.exe"));
         assert_eq!(parse_reg_exe("ERROR: not found"), None);
         assert_eq!(roblox_dir(r"C:\R\Versions\version-1\RobloxPlayerBeta.exe").as_deref(), Some(r"c:\r\versions\"));
+        for exe in ["RobloxCrashHandler.exe", "UnityCrashHandler64.exe", "crashpad_handler.exe", "CrashReportClient.exe"] {
+            assert!(is_crash_handler(&format!(r"C:\Game\{exe}")));
+        }
+        assert!(!is_crash_handler(r"C:\crashpad\CrashBandicootNSaneTrilogy.exe")); // a real game
         // A process counts as running, until it puts itself in the background.
         let mut ping = Command::new("ping").args(["-n", "20", "127.0.0.1"]).creation_flags(NO_WINDOW).spawn().unwrap();
         thread::sleep(Duration::from_millis(300));
