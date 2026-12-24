@@ -13,17 +13,25 @@ function PublicKey {
     ($m -replace '^Modulus=', '').Trim().ToLower()
 }
 
-if (-not (Test-Path $KeyFile)) {
-    if ((Get-Item $pub).Length -gt 0) { throw "$KeyFile is missing. Restore your backup: copies people already have only accept that key." }
-    New-Item -ItemType Directory -Force (Split-Path $KeyFile) | Out-Null
-    Write-Host 'Choose a strong password for your new signing key. You type it for every release.'
-    & $openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -aes256 -out $KeyFile; Check 'Creating the signing key'
-    Write-Host 'Once more, to read the public half:'
-    [IO.File]::WriteAllText("$PWD\$pub", (PublicKey))
+# No public half yet: first run, or one that stopped halfway. An existing key is kept.
+if ((Get-Item $pub).Length -eq 0) {
+    if (-not (Test-Path $KeyFile)) {
+        New-Item -ItemType Directory -Force (Split-Path $KeyFile) | Out-Null
+        Write-Host 'Choose a strong password for your new signing key. You type it for every release.'
+        & $openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -aes256 -out "$KeyFile.new"; Check 'Creating the signing key'
+        Move-Item "$KeyFile.new" $KeyFile
+    }
+    Write-Host "Your key is $KeyFile. Type its password to read the public half (nothing shows while you type):"
+    foreach ($try in 1..3) {
+        try { $key = PublicKey; break } catch { Write-Host 'That did not work. Most likely a typo in the password.' }
+    }
+    if (-not $key) { throw "Could not read the key. Run this again to retry. If the password is lost, delete $KeyFile to start over." }
+    [IO.File]::WriteAllText("$PWD\$pub", $key)
     Write-Host "Done. Back up $KeyFile and its password somewhere safe, and never share them."
     Write-Host "Then commit and push $pub, and run this again to publish."
     return
 }
+if (-not (Test-Path $KeyFile)) { throw "$KeyFile is missing. Restore your backup: copies people already have only accept that key." }
 
 if (git status --porcelain) { throw 'Commit your changes first: a release must match a commit.' }
 git fetch -q; Check 'git fetch'
