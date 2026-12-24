@@ -4,7 +4,7 @@
 use crate::{Command, CommandExt, NO_WINDOW};
 use std::{fs, path::Path};
 
-const URL: &str = "https://github.com/SpaceJamp/Occam/releases/latest/download/";
+const URL: &str = "https://github.com/SpaceJamp/Occam/releases/";
 /// Modulus (hex) of the public key, exponent 65537. Written by release.ps1; the private key never leaves its owner.
 const KEY: &str = include_str!("../assets/update-key.txt");
 
@@ -57,6 +57,10 @@ fn signed(data: &[u8], sig: &[u8], key: &str) -> bool {
     }
 }
 
+fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| l.split_once('=').filter(|(key, _)| *key == name)).map(|(_, v)| v.trim())
+}
+
 /// The release in a signed update.txt, or None if it isn't newer than `current`: an old signed release must not
 /// be able to bring back bugs that were fixed since.
 fn newer(text: &[u8], sig: &[u8], key: &str, current: u32) -> Result<Option<Release>, String> {
@@ -65,9 +69,8 @@ fn newer(text: &[u8], sig: &[u8], key: &str, current: u32) -> Result<Option<Rele
     }
     let text = String::from_utf8_lossy(text).replace('\r', "");
     let (text, notes) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let get = |k: &str| text.lines().find_map(|l| l.split_once('=').filter(|(key, _)| *key == k)).map(|(_, v)| v.trim());
-    let build = get("build").and_then(|b| b.parse().ok()).ok_or("The update has no build number")?;
-    let sha256 = get("sha256").ok_or("The update has no fingerprint")?.to_lowercase();
+    let build = field(text, "build").and_then(|b| b.parse().ok()).ok_or("The update has no build number")?;
+    let sha256 = field(text, "sha256").ok_or("The update has no fingerprint")?.to_lowercase();
     Ok((build > current).then(|| Release { build, sha256, notes: notes.trim().into() }))
 }
 
@@ -89,12 +92,21 @@ pub fn check() -> Result<Option<Release>, String> {
         return Err("Updates aren't set up yet: there's no signing key".into());
     }
     let current = env!("OCCAM_BUILD").parse().map_err(|_| "This copy has no build number, so it can't tell what's newer")?;
-    newer(&download("update.txt")?, &download("update.txt.sig")?, KEY, current)
+    latest(current)
+}
+
+fn latest(current: u32) -> Result<Option<Release>, String> {
+    // GitHub keeps sending "latest" to the previous release for minutes, separately for each file. So ask with an
+    // address it hasn't seen, and take the other files from that very build. Unsigned, the number only picks the address.
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+    let text = download(&format!("latest/download/update.txt?{now}"))?;
+    let build: u32 = field(&String::from_utf8_lossy(&text), "build").and_then(|b| b.parse().ok()).ok_or("The update has no build number")?;
+    newer(&text, &download(&format!("download/build-{build}/update.txt.sig"))?, KEY, current)
 }
 
 /// Downloads `r` and puts it in place of the running `exe`. The new one runs from the next start.
 pub fn install(r: &Release, exe: &Path) -> Result<(), String> {
-    replace(exe, &download("Occam.exe")?, r)
+    replace(exe, &download(&format!("download/build-{}/Occam.exe", r.build))?, r)
 }
 
 fn replace(exe: &Path, new: &[u8], r: &Release) -> Result<(), String> {
@@ -119,6 +131,20 @@ mod tests {
     const TEXT: &[u8] = include_bytes!("../assets/test-update.txt");
     const SIG: &[u8] = include_bytes!("../assets/test-update.txt.sig");
     const TEST_KEY: &str = include_str!("../assets/test-update-key.txt");
+
+    #[test]
+    #[ignore = "needs the internet: checks the release that's on GitHub now"]
+    fn published_release() {
+        let r = latest(0).unwrap().unwrap();
+        let dir = std::env::temp_dir().join(format!("occam-release-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let exe = dir.join("Occam.exe");
+        fs::write(&exe, "running").unwrap();
+        let done = install(&r, &exe);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(done, Ok(()));
+        println!("build {} installs:\n{}", r.build, r.notes);
+    }
 
     #[test]
     fn only_signed_newer_releases() {

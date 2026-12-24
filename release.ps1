@@ -56,7 +56,7 @@ git fetch -q --tags
 $last = git tag --list 'build-*' --sort=-creatordate | Select-Object -First 1
 $range = if ($last) { "$last..HEAD" } else { '-5' }
 [IO.File]::WriteAllLines("$PWD\$out\notes.txt", [string[]](git log $range --format='- %s'))
-if (-not $NoPublish) { Start-Process notepad "$out\notes.txt"; Read-Host "Rewrite what's new in Notepad, save it, then press Enter here" | Out-Null }
+if (-not $NoPublish) { Start-Process notepad "$out\notes.txt"; Read-Host "Rewrite what's new in Notepad, save it, then press Enter here" -AsSecureString | Out-Null }
 $notes = [IO.File]::ReadAllText("$PWD\$out\notes.txt")
 [IO.File]::WriteAllText("$PWD\$out\update.txt", "build=$build`nsha256=$hash`n`n$notes")
 Write-Host 'Type the password once more, to sign the release:'
