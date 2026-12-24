@@ -28,13 +28,22 @@ It frees up your PC while you play and puts everything back when you stop.
 - **Updates**: Occam looks for a new version on GitHub shortly after it starts and once a day, and shows what's new when there is one (never while boosted). You can also check in Settings. Nothing is installed until you say so. Occam only installs newer builds signed with the author's key, checked before anything is replaced. The build number is under the logo.
 - **Commands**: `Occam.exe --boost`, `--restore` and `--quit` control the copy that's already running.
 
-## Requirements
+## Install
 
-- Windows 10 or 11
-- [Rust](https://rustup.rs) (to build it)
-- Administrator rights. Occam always runs as admin, so Windows shows a UAC prompt each time you open it.
+You need Windows 10 or 11 and administrator rights.
 
-## Build and run
+1. Download `Occam.exe` from the [latest release](https://github.com/SpaceJamp/Occam/releases/latest). The other files there are for the updater.
+2. Make a folder `C:\Program Files\Occam` and move `Occam.exe` into it. Only admins can change files there, so no other program can swap Occam for something else.
+3. Open it. Windows may say "Windows protected your PC", because Occam doesn't have a paid publisher certificate. If you downloaded it from the link above, choose *More info*, then *Run anyway*.
+4. Say yes to the admin prompt. Windows asks each time you open Occam, but not when it starts with Windows (turn that on in Settings).
+
+After that, Occam tells you when there's an update.
+
+To uninstall, turn off *Start Occam with Windows* in Settings, quit Occam from its tray icon and delete the folder.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) and Git.
 
 ```powershell
 cargo build --release
