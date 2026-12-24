@@ -8,8 +8,18 @@ $env:Path += ";$env:USERPROFILE\.cargo\bin"
 $openssl = "$env:ProgramFiles\Git\usr\bin\openssl.exe"
 $pub = 'assets\update-key.txt'
 function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed" } }
+# For the steps that ask for the key's password.
+function Retry($what, $run) {
+    foreach ($try in 1..3) {
+        $result = & $run
+        if ($LASTEXITCODE -eq 0) { return $result }
+        Write-Host "$what did not work. Most likely a typo in the password." -ForegroundColor Yellow
+    }
+    throw "$what failed three times. Run this again to retry."
+}
 function PublicKey {
-    $m = & $openssl rsa -in $KeyFile -noout -modulus; Check 'Reading the signing key'
+    Write-Host 'Type the password of your signing key (nothing shows while you type):'
+    $m = Retry 'Reading the signing key' { & $openssl rsa -in $KeyFile -noout -modulus }
     ($m -replace '^Modulus=', '').Trim().ToLower()
 }
 
@@ -21,12 +31,8 @@ if ((Get-Item $pub).Length -eq 0) {
         & $openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -aes256 -out "$KeyFile.new"; Check 'Creating the signing key'
         Move-Item "$KeyFile.new" $KeyFile
     }
-    Write-Host "Your key is $KeyFile. Type its password to read the public half (nothing shows while you type):"
-    foreach ($try in 1..3) {
-        try { $key = PublicKey; break } catch { Write-Host 'That did not work. Most likely a typo in the password.' }
-    }
-    if (-not $key) { throw "Could not read the key. Run this again to retry. If the password is lost, delete $KeyFile to start over." }
-    [IO.File]::WriteAllText("$PWD\$pub", $key)
+    Write-Host "Your key is $KeyFile. If its password is lost, delete it and run this again."
+    [IO.File]::WriteAllText("$PWD\$pub", (PublicKey))
     Write-Host "Done. Back up $KeyFile and its password somewhere safe, and never share them."
     Write-Host "Then commit and push $pub, and run this again to publish."
     return
@@ -50,11 +56,13 @@ git fetch -q --tags
 $last = git tag --list 'build-*' --sort=-creatordate | Select-Object -First 1
 $range = if ($last) { "$last..HEAD" } else { '-5' }
 [IO.File]::WriteAllLines("$PWD\$out\notes.txt", [string[]](git log $range --format='- %s'))
-if (-not $NoPublish) { Write-Host "Rewrite what's new in Notepad, save and close it."; Start-Process notepad "$out\notes.txt" -Wait }
+if (-not $NoPublish) { Start-Process notepad "$out\notes.txt"; Read-Host "Rewrite what's new in Notepad, save it, then press Enter here" | Out-Null }
 $notes = [IO.File]::ReadAllText("$PWD\$out\notes.txt")
 [IO.File]::WriteAllText("$PWD\$out\update.txt", "build=$build`nsha256=$hash`n`n$notes")
-& $openssl dgst -sha256 -sign $KeyFile -out "$out\update.txt.sig" "$out\update.txt"; Check 'Signing'
+Write-Host 'Type the password once more, to sign the release:'
+Retry 'Signing' { & $openssl dgst -sha256 -sign $KeyFile -out "$out\update.txt.sig" "$out\update.txt" }
 Write-Host "Build $build is signed: $out"
 if ($NoPublish) { return }
 if ((Read-Host "Publish build $build for everyone? (yes/no)") -ne 'yes') { return }
 gh release create "build-$build" "$out\Occam.exe" "$out\update.txt" "$out\update.txt.sig" --title "Build $build" --notes-file "$out\notes.txt" --latest --target (git rev-parse HEAD); Check 'Publishing'
+Write-Host "Build $build is published."
