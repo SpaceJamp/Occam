@@ -11,8 +11,14 @@ fn main() {
         out.map_or("unknown".into(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     // Build number: how many commits it has. The commit ends in "-dirty" if built from uncommitted changes.
-    println!("cargo:rustc-env=OCCAM_BUILD={}", git(&["rev-list", "--count", "HEAD"]));
+    let build = git(&["rev-list", "--count", "HEAD"]);
+    println!("cargo:rustc-env=OCCAM_BUILD={build}");
     println!("cargo:rustc-env=OCCAM_COMMIT={}", git(&["describe", "--always", "--dirty", "--exclude=*"]));
-    let admin: &[&str] = if std::env::var("PROFILE").as_deref() == Ok("release") { &["REQUIRE_ADMIN"] } else { &[] };
-    embed_resource::compile("icon.rc", admin).manifest_optional().unwrap();
+
+    // Shown in the exe's Properties.
+    let mut macros = vec![format!("BUILD={}", build.parse().unwrap_or(0)), format!("BUILD_TEXT=\"{build}\"")];
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        macros.push("REQUIRE_ADMIN".into());
+    }
+    embed_resource::compile("icon.rc", &macros).manifest_optional().unwrap();
 }

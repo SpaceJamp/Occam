@@ -1179,7 +1179,7 @@ impl App {
             ui.label(RichText::new("OCCAM").color(GREEN).strong().size(30.0));
         });
         ui.label(RichText::new("game booster").color(Color32::GRAY));
-        ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"), " build ", env!("OCCAM_BUILD"))).small().color(Color32::GRAY))
+        ui.label(RichText::new(concat!("Build ", env!("OCCAM_BUILD"))).small().color(Color32::GRAY))
             .on_hover_text(concat!("Commit ", env!("OCCAM_COMMIT")));
         ui.add_space(28.0);
         for (p, label) in [(Page::Games, "Games"), (Page::Boost, "Boost"), (Page::Diagnostics, "Diagnostics"), (Page::Settings, "Settings")] {
