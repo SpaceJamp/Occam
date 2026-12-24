@@ -1545,11 +1545,6 @@ impl App {
 }
 
 impl eframe::App for App {
-    // Clear to see-through so the popup window shows the screen behind it (the main window is all panels anyway).
-    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
-    }
-
     // Close handling lives here, not in `ui`: eframe also runs `logic` (and only `logic`) while the window is
     // minimized or hidden, and decides on a close request in that pass.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -1705,13 +1700,15 @@ impl App {
             return;
         }
         // The window is created hidden. Once it exists: turn off Windows' open/close animation (the "zoom out
-        // from somewhere" effect) and make it a layered window, then show it.
+        // from somewhere" effect), have it round the corners, and make it a layered window, then show it.
         if self.toast_hwnd == 0 {
             let title: Vec<u16> = TOAST_TITLE.encode_utf16().chain([0]).collect();
             let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
             if hwnd != 0 {
                 unsafe {
                     DwmSetWindowAttribute(hwnd, 3, &1, 4); // DWMWA_TRANSITIONS_FORCEDISABLED = TRUE
+                    DwmSetWindowAttribute(hwnd, 33, &2, 4); // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
+                    DwmSetWindowAttribute(hwnd, 34, &-2, 4); // DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE: the card has its own
                     SetWindowLongPtrW(hwnd, -20, GetWindowLongPtrW(hwnd, -20) | 0x80000); // GWL_EXSTYLE |= WS_EX_LAYERED
                 }
                 self.toast_hwnd = hwnd;
@@ -1720,9 +1717,8 @@ impl App {
         ctx.request_repaint(); // animate every frame while it's up
         let alpha = popup_alpha(t, SHOW);
         if self.toast_hwnd != 0 {
-            // Windows fades the whole window, and pure black (the cleared background) is see-through.
-            // The Vulkan surface itself can't show what's behind it, so its own alpha isn't enough.
-            unsafe { SetLayeredWindowAttributes(self.toast_hwnd, 0, (alpha * 255.0) as u8, 0x1 | 0x2) }; // LWA_COLORKEY | LWA_ALPHA
+            // Windows fades the whole window: the Vulkan surface itself can't show what's behind it.
+            unsafe { SetLayeredWindowAttributes(self.toast_hwnd, 0, (alpha * 255.0) as u8, 0x2) }; // LWA_ALPHA
             // Every frame: a game opening right now may put itself above other always-on-top windows.
             unsafe { SetWindowPos(self.toast_hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10) }; // HWND_TOPMOST; NOSIZE | NOMOVE | NOACTIVATE
         }
@@ -1742,29 +1738,51 @@ impl App {
             .with_active(false) // never take focus: that would minimize a fullscreen game
             .with_mouse_passthrough(true);
         let game = self.sh.status.lock().unwrap().game.clone();
-        let (accent, title, detail) = if on {
-            (GREEN, "Boost on", game.unwrap_or_else(|| "Your PC is ready to play".into()))
+        let ease = move |from: f32, secs: f32| 1.0 - (1.0 - ((t - from) / secs).clamp(0.0, 1.0)).powi(3);
+        // On: the ring fills. Off: it starts green, then the ring drains and the color goes with it.
+        let (accent, ring, title, detail) = if on {
+            (GREEN, ease(0.15, 1.0), "Boost on", game.unwrap_or_else(|| "Your PC is ready to play".into()))
         } else {
-            (Color32::from_rgb(0x9a, 0xa4, 0xb0), "Boost off", "Everything is back to normal".into())
+            let off = ease(0.35, 1.0);
+            (GREEN.lerp_to_gamma(Color32::from_rgb(0x9a, 0xa4, 0xb0), off), 1.0 - off, "Boost off", "Everything is back to normal".into())
         };
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("toast"), builder, |ui, _| {
             // From the popup's own window too: eframe slows repaints asked for by a hidden main window to 10 a second.
             ui.ctx().request_repaint();
-            // Everything drawn stays inside the card, and nothing is pure black: that's the see-through key.
-            let r = ui.max_rect().shrink(1.0);
+            // The card fills the whole window: anything left over would show as black around it.
+            let r = ui.max_rect();
             let p = ui.painter();
-            let back = Color32::from_rgb(16, 18, 22);
-            p.rect_filled(r, 16.0, back);
-            p.rect_stroke(r, 16.0, Stroke::new(1.0, back.lerp_to_gamma(accent, 0.45)), egui::StrokeKind::Inside);
-            let ease = |from: f32, secs: f32| 1.0 - (1.0 - ((t - from) / secs).clamp(0.0, 1.0)).powi(3);
+            let back = Color32::from_rgb(14, 16, 20);
+            // Card in thin columns, so the accent can fade out to the right and a slanted streak of light can cross it.
+            const COLUMNS: u32 = 80;
+            let fade = move |x: f32| (1.0 - (x - r.left()) / r.width()).clamp(0.0, 1.0).powi(2);
+            let streak = r.left() - 60.0 + (r.width() + 120.0) * ((t - 0.45) / 0.9);
+            let mut card = egui::Mesh::default();
+            for i in 0..=COLUMNS {
+                let x = r.left() + r.width() * i as f32 / COLUMNS as f32;
+                for (y, slant) in [(r.top(), 14.0), (r.bottom(), -14.0)] {
+                    let light = if on { (-((x - streak - slant) / 20.0).powi(2)).exp() * 0.16 } else { 0.0 };
+                    card.colored_vertex(egui::pos2(x, y), back.lerp_to_gamma(accent, 0.24 * fade(x)).lerp_to_gamma(Color32::WHITE, light));
+                }
+                if i > 0 {
+                    let v = i * 2;
+                    card.add_triangle(v - 2, v - 1, v);
+                    card.add_triangle(v - 1, v, v + 1);
+                }
+            }
+            p.add(card);
+            let mut edge = Vec::new(); // follows Windows' 8 point corners
+            egui::epaint::tessellator::path::rounded_rectangle(&mut edge, egui::epaint::RoundedRect::new(r.shrink(0.75), 7.25));
+            p.add(egui::Shape::closed_line(edge, egui::epaint::PathStroke::new_uv(1.5, move |_, pos| back.lerp_to_gamma(accent, 0.15 + 0.7 * fade(pos.x)))));
 
             // Badge: the razor blade in a ring that draws itself, on a soft glow.
             let c = egui::pos2(r.left() + 46.0, r.center().y);
             for i in 0..12 {
-                p.circle_filled(c, 40.0 - i as f32 * 1.5, accent.gamma_multiply(0.012));
+                p.circle_filled(c, 40.0 - i as f32 * 1.5, accent.gamma_multiply(0.02));
             }
-            p.circle_stroke(c, 27.0, Stroke::new(2.5, back.lerp_to_gamma(accent, 0.2)));
-            let turn = ease(0.15, 1.0) * std::f32::consts::TAU;
+            p.circle_filled(c, 27.0, back); // dark inside, so the blade stands out
+            p.circle_stroke(c, 27.0, Stroke::new(2.5, back.lerp_to_gamma(accent, 0.3)));
+            let turn = ring * std::f32::consts::TAU;
             let arc = (0..=64).map(|i| c + 27.0 * egui::Vec2::angled(turn * i as f32 / 64.0 - std::f32::consts::FRAC_PI_2)).collect();
             p.add(egui::Shape::line(arc, Stroke::new(2.5, accent)));
             let rot = egui::emath::Rot2::from_angle(-28f32.to_radians());
@@ -1783,8 +1801,8 @@ impl App {
 
             // Text slides into place.
             let x = r.left() + 92.0 - 12.0 * (1.0 - ease(0.1, 0.6));
-            p.text(egui::pos2(x, c.y - 12.0), Align2::LEFT_CENTER, title, FontId::proportional(22.0), Color32::WHITE);
-            let mut line = egui::text::LayoutJob::simple_singleline(detail.clone(), FontId::proportional(14.0), Color32::from_rgb(0xa8, 0xb0, 0xba));
+            p.text(egui::pos2(x, c.y - 12.0), Align2::LEFT_CENTER, title, FontId::proportional(24.0), Color32::WHITE);
+            let mut line = egui::text::LayoutJob::simple_singleline(detail.clone(), FontId::proportional(14.0), Color32::from_rgb(0xb8, 0xc0, 0xca));
             line.wrap = egui::text::TextWrapping::truncate_at_width(r.right() - 16.0 - (r.left() + 92.0)); // long game names end in ...
             let line = p.layout_job(line);
             p.galley(egui::pos2(x, c.y + 13.0 - line.size().y / 2.0), line, Color32::WHITE);
