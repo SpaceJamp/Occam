@@ -493,6 +493,7 @@ impl Settings {
 struct Status {
     boosted: bool,
     game: Option<String>,
+    since: Option<std::time::Instant>,
 }
 
 #[derive(Default, Clone)]
@@ -528,7 +529,7 @@ struct Shared {
     settings: Mutex<Settings>,
     games: Mutex<Vec<Game>>,
     raised: Mutex<Vec<(u32, u32)>>, // (pid, priority before) of game processes set to High
-    toast: Mutex<Option<(bool, std::time::Instant)>>, // (boost on?, when) for the on-screen popup
+    toast: Mutex<Option<(bool, std::time::Instant, Option<String>)>>, // (boost on?, when, how long it was on) for the on-screen popup
     show: std::sync::atomic::AtomicBool, // tray asked to open the window
     quit: std::sync::atomic::AtomicBool, // tray asked to quit
     worker_done: std::sync::atomic::AtomicBool, // worker finished any boost in progress and restored
@@ -774,8 +775,12 @@ fn boost(sh: &Shared, game: Option<&str>) {
         }
     }
     MANUAL_BOOST.store(game.is_none(), Relaxed);
-    *sh.status.lock().unwrap() = Status { boosted: true, game: game.map(Into::into) };
-    *sh.toast.lock().unwrap() = Some((true, std::time::Instant::now()));
+    let now = std::time::Instant::now();
+    {
+        let mut st = sh.status.lock().unwrap();
+        *st = Status { boosted: true, game: game.map(Into::into), since: st.since.or(Some(now)) };
+    }
+    *sh.toast.lock().unwrap() = Some((true, now, None));
     sh.say("Boost ON");
 }
 
@@ -794,6 +799,16 @@ fn start_service(name: &str) -> Result<(), bool> {
         thread::sleep(Duration::from_millis(500));
     }
     Err(true)
+}
+
+/// "Boosted for 1 h 12 min", or None for less than a minute.
+fn boosted_for(minutes: u64) -> Option<String> {
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => None,
+        (0, m) => Some(format!("Boosted for {m} min")),
+        (h, 0) => Some(format!("Boosted for {h} h")),
+        (h, m) => Some(format!("Boosted for {h} h {m} min")),
+    }
 }
 
 fn restore(sh: &Shared) {
@@ -838,7 +853,8 @@ fn restore(sh: &Shared) {
         if failed.is_empty() { fs::remove_file(file).ok() } else { fs::write(file, failed).ok() };
     }
     // Popup before status: anything that sees "not boosted" can count on the popup already being up.
-    *sh.toast.lock().unwrap() = Some((false, std::time::Instant::now()));
+    let lasted = sh.status.lock().unwrap().since.and_then(|t| boosted_for(t.elapsed().as_secs() / 60));
+    *sh.toast.lock().unwrap() = Some((false, std::time::Instant::now(), lasted));
     MANUAL_BOOST.store(false, Relaxed);
     *sh.status.lock().unwrap() = Status::default();
     sh.say("Boost OFF");
@@ -1692,7 +1708,7 @@ impl App {
     /// "Boost on/off" card in the bottom left of the screen for ~3 seconds, over the game: fades in, fades out.
     fn toast(&mut self, ctx: &egui::Context) {
         const SHOW: f32 = 3.4;
-        let Some((on, at)) = *self.sh.toast.lock().unwrap() else { return };
+        let Some((on, at, lasted)) = self.sh.toast.lock().unwrap().clone() else { return };
         let t = at.elapsed().as_secs_f32();
         if t >= SHOW {
             *self.sh.toast.lock().unwrap() = None;
@@ -1744,7 +1760,7 @@ impl App {
             (GREEN, ease(0.15, 1.0), "Boost on", game.unwrap_or_else(|| "Your PC is ready to play".into()))
         } else {
             let off = ease(0.35, 1.0);
-            (GREEN.lerp_to_gamma(Color32::from_rgb(0x9a, 0xa4, 0xb0), off), 1.0 - off, "Boost off", "Everything is back to normal".into())
+            (GREEN.lerp_to_gamma(Color32::from_rgb(0x9a, 0xa4, 0xb0), off), 1.0 - off, "Boost off", lasted.unwrap_or_else(|| "Everything is back to normal".into()))
         };
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("toast"), builder, |ui, _| {
             // From the popup's own window too: eframe slows repaints asked for by a hidden main window to 10 a second.
@@ -2373,6 +2389,7 @@ mod tests {
 
     #[test]
     fn parsers() {
+        assert_eq!([0, 5, 60, 72].map(boosted_for), [None, Some("Boosted for 5 min".into()), Some("Boosted for 1 h".into()), Some("Boosted for 1 h 12 min".into())]);
         assert_eq!(
             parse_scheme("Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n"),
             Some("381b4222-f694-41f0-9685-ff5bb260df2e")

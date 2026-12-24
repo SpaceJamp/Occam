@@ -22,7 +22,7 @@ It frees up your PC while you play and puts everything back when you stop.
 - **Tray**: closing the window hides Occam to the tray, where auto-boost keeps running. Right-click the tray icon to boost, restore or quit. You can make closing the window quit instead.
 - **Startup**: start with Windows, in the tray or in a window, after a delay, and boosted right away if you like.
 - **Recovers by itself**: if Occam crashes or the graphics driver resets, it restarts, undoes what was left and boosts again if needed.
-- **Boost popup**: a small card fades in at the bottom left of the screen when a boost turns on or off.
+- **Boost popup**: a small card fades in at the bottom left of the screen when a boost turns on or off, and says how long you were boosted.
 - **Auto-boost**: boosts when a game from your library starts, even if you start it from Steam. Restores when the game closes.
 - **Diagnostics**: live CPU, memory and disk usage, plus health checks. Shows which programs use the most RAM and which write the most to disk, and lets you stop a program that writes heavily (you confirm first). Copy everything as a text report.
 - **Updates**: Occam looks for a new version on GitHub shortly after it starts and once a day, and shows what's new when there is one (never while boosted). You can also check in Settings. Nothing is installed until you say so. Occam only installs newer builds signed with the author's key, checked before anything is replaced. The build number is under the logo.
