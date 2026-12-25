@@ -8,18 +8,26 @@ $env:Path += ";$env:USERPROFILE\.cargo\bin"
 $openssl = "$env:ProgramFiles\Git\usr\bin\openssl.exe"
 $pub = 'assets\update-key.txt'
 function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed" } }
-# For the steps that ask for the key's password.
-function Retry($what, $run) {
+# Runs an openssl step that needs the key's password. It's asked for once, then kept encrypted by Windows so that
+# only this account on this PC can read it. Anything running as this account can too: delete the file to be asked again.
+$passFile = "$KeyFile.password"
+function WithKey($what, $run) {
     foreach ($try in 1..3) {
-        $result = & $run
-        if ($LASTEXITCODE -eq 0) { return $result }
-        Write-Host "$what did not work. Most likely a typo in the password." -ForegroundColor Yellow
+        if (-not (Test-Path $passFile)) {
+            Read-Host 'Password of your signing key (this PC will remember it)' -AsSecureString | ConvertFrom-SecureString | Set-Content $passFile
+        }
+        try {
+            $env:OCCAM_KEY_PASSWORD = [Net.NetworkCredential]::new('', (Get-Content $passFile | ConvertTo-SecureString)).Password
+            $result = & $run
+            if ($LASTEXITCODE -eq 0) { return $result }
+        } catch { Write-Host $_ } finally { $env:OCCAM_KEY_PASSWORD = $null }
+        Remove-Item $passFile
+        Write-Host "$what did not work. Most likely the password is wrong." -ForegroundColor Yellow
     }
     throw "$what failed three times. Run this again to retry."
 }
 function PublicKey {
-    Write-Host 'Type the password of your signing key (nothing shows while you type):'
-    $m = Retry 'Reading the signing key' { & $openssl rsa -in $KeyFile -noout -modulus }
+    $m = WithKey 'Reading the signing key' { & $openssl rsa -in $KeyFile -passin env:OCCAM_KEY_PASSWORD -noout -modulus }
     ($m -replace '^Modulus=', '').Trim().ToLower()
 }
 
@@ -27,7 +35,7 @@ function PublicKey {
 if ((Get-Item $pub).Length -eq 0) {
     if (-not (Test-Path $KeyFile)) {
         New-Item -ItemType Directory -Force (Split-Path $KeyFile) | Out-Null
-        Write-Host 'Choose a strong password for your new signing key. You type it for every release.'
+        Write-Host 'Choose a strong password for your new signing key. You need it again on another PC, or to restore a backup.'
         & $openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -aes256 -out "$KeyFile.new"; Check 'Creating the signing key'
         Move-Item "$KeyFile.new" $KeyFile
     }
@@ -59,8 +67,7 @@ $range = if ($last) { "$last..HEAD" } else { '-5' }
 if (-not $NoPublish) { Start-Process notepad "$out\notes.txt"; Read-Host "Rewrite what's new in Notepad, save it, then press Enter here" -AsSecureString | Out-Null }
 $notes = [IO.File]::ReadAllText("$PWD\$out\notes.txt")
 [IO.File]::WriteAllText("$PWD\$out\update.txt", "build=$build`nsha256=$hash`n`n$notes")
-Write-Host 'Type the password once more, to sign the release:'
-Retry 'Signing' { & $openssl dgst -sha256 -sign $KeyFile -out "$out\update.txt.sig" "$out\update.txt" }
+WithKey 'Signing' { & $openssl dgst -sha256 -sign $KeyFile -passin env:OCCAM_KEY_PASSWORD -out "$out\update.txt.sig" "$out\update.txt" }
 Write-Host "Build $build is signed: $out"
 if ($NoPublish) { return }
 if ((Read-Host "Publish build $build for everyone? (yes/no)") -ne 'yes') { return }
