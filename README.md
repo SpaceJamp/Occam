@@ -60,7 +60,7 @@ cargo test -- --ignored --nocapture
 
 ## Publish an update
 
-`.\release.ps1` builds, signs and publishes a release. The first run creates the signing key, protected by a password you choose. That PC remembers the password, encrypted for your Windows account; delete `release-key.pem.password` to be asked again. Keep a backup of `%USERPROFILE%\.occam\release-key.pem`: without it, copies people already have can't update anymore. Anyone who gets the key and its password can put anything on their PCs.
+Describe the changes in `whats-new.txt`: people see that text when Occam offers the update. Then `.\release.ps1` builds, signs and publishes a release. The first run creates the signing key, protected by a password you choose. That PC remembers the password, encrypted for your Windows account; delete `release-key.pem.password` to be asked again. Keep a backup of `%USERPROFILE%\.occam\release-key.pem`: without it, copies people already have can't update anymore. Anyone who gets the key and its password can put anything on their PCs.
 
 ## Where it keeps its data
 
